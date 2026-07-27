@@ -1,0 +1,89 @@
+defmodule Regc.Oci.Registry.Subject do
+  @moduledoc false
+
+  alias Regc.Oci.{Error, Reference}
+
+  @enforce_keys [
+    :kind,
+    :fetch_stage,
+    :verify_stage,
+    :too_large_code,
+    :invalid_content_code,
+    :limit_option,
+    :name,
+    :request_failed_message
+  ]
+  defstruct [
+    :kind,
+    :digest,
+    :fetch_stage,
+    :verify_stage,
+    :too_large_code,
+    :invalid_content_code,
+    :limit_option,
+    :name,
+    :request_failed_message
+  ]
+
+  @type input :: :manifest | {:config, String.t()}
+  @type t :: %__MODULE__{
+          kind: :manifest | :config,
+          digest: String.t() | nil,
+          fetch_stage: atom(),
+          verify_stage: atom(),
+          too_large_code: atom(),
+          invalid_content_code: atom(),
+          limit_option: atom(),
+          name: String.t(),
+          request_failed_message: String.t()
+        }
+
+  @spec new(input()) :: t()
+  def new(:manifest) do
+    %__MODULE__{
+      kind: :manifest,
+      fetch_stage: :manifest_fetch,
+      verify_stage: :manifest_verify,
+      too_large_code: :manifest_too_large,
+      invalid_content_code: :invalid_manifest,
+      limit_option: :max_manifest_bytes,
+      name: "manifest",
+      request_failed_message: "manifest request failed"
+    }
+  end
+
+  def new({:config, digest}) do
+    %__MODULE__{
+      kind: :config,
+      digest: digest,
+      fetch_stage: :config_fetch,
+      verify_stage: :config_verify,
+      too_large_code: :config_too_large,
+      invalid_content_code: :invalid_config,
+      limit_option: :max_config_bytes,
+      name: "config",
+      request_failed_message: "config blob request failed"
+    }
+  end
+
+  @spec fetch_error(t(), atom(), String.t(), Reference.t(), keyword()) ::
+          {:error, Error.t()}
+  def fetch_error(%__MODULE__{} = subject, code, message, reference, opts \\ []) do
+    error(subject, subject.fetch_stage, code, message, reference, opts)
+  end
+
+  @spec verify_error(t(), atom(), String.t(), Reference.t(), keyword()) ::
+          {:error, Error.t()}
+  def verify_error(%__MODULE__{} = subject, code, message, reference, opts \\ []) do
+    error(subject, subject.verify_stage, code, message, reference, opts)
+  end
+
+  defp error(subject, stage, code, message, reference, opts) do
+    opts =
+      opts
+      |> Keyword.put(:reference, reference)
+      |> Keyword.put(:digest, subject.digest)
+
+    Error.result(stage, code, message, opts)
+  end
+end
