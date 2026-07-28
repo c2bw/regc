@@ -3,7 +3,7 @@ defmodule Regc.MixProject do
 
   @version "0.0.1"
   @url "https://github.com/c2bw/regc"
-  @description "OCI/Docker image metadata validator and resolver for Elixir"
+  @description "Verified OCI/Docker registry client library for Elixir"
 
   def project do
     [

@@ -293,6 +293,64 @@ Regc.Artifact.close(artifact)
 Artifact pulls expose incrementally verified blob readers. Consume each reader
 to EOF or call `Regc.Artifact.close/1`.
 
+## Immutable image mutation
+
+`Regc.Mutate` transforms manifest and image-config documents in memory. It
+does not write to a registry or OCI layout. Input and output descriptors are
+verified, unchanged documents retain their exact bytes, and every operation
+returns a new mutation value plus an explicit change record.
+
+```elixir
+{:ok, image} =
+  Regc.Manifest.get(
+    client,
+    "registry.example.com/team/app:release"
+  )
+
+{:ok, config_reader} =
+  Regc.Blob.get(
+    client,
+    "registry.example.com/team/app",
+    image.config
+  )
+
+config_raw =
+  config_reader
+  |> Enum.to_list()
+  |> IO.iodata_to_binary()
+
+with {:ok, mutation} <- Regc.Mutate.new(image, config_raw),
+     {:ok, mutation} <-
+       Regc.Mutate.Config.put_label(
+         mutation,
+         "org.example.release",
+         "stable"
+       ),
+     {:ok, result} <- Regc.Mutate.finalize(mutation),
+     {:ok, _config} <-
+       Regc.Blob.put(
+         client,
+         "registry.example.com/team/app",
+         result.config_raw,
+         descriptor: result.config_descriptor
+       ),
+     {:ok, _manifest} <-
+       Regc.Manifest.put(
+         client,
+         "registry.example.com/team/app:stable",
+         result.manifest_raw,
+         media_type: result.manifest_descriptor.media_type
+       ) do
+  {:ok, result}
+end
+```
+
+Manifest/index annotations and OCI/Docker media-type conversion live in
+`Regc.Mutate.Manifest`. Labels, volumes, exposed ports, and reproducible
+timestamp normalization live in `Regc.Mutate.Config`. Layer removal and exact
+prefix rebasing live in `Regc.Mutate.Layer`. `Regc.Mutate.finalize/2` can also
+materialize the documents with SHA-256, SHA-384, or SHA-512 descriptors.
+
 ## Check a tag
 
 Platform selection is optional. This makes the default safe for checking a
@@ -562,13 +620,14 @@ Supported:
 - manifest-only retagging;
 - local OCI image-layout storage and registry/layout import and export;
 - streamed OCI artifact push, pull, and copy with subject relationships;
+- immutable manifest, config, timestamp, layer, rebase, media-type, and digest
+  mutation APIs;
 - SHA-256, SHA-384, and SHA-512 content verification; and
 - verified image-config retrieval, including inline config data.
 
 Not currently supported:
 
-- Docker schema-1 manifests and Docker archive import/export; or
-- image mutation APIs.
+- Docker schema-1 manifests or Docker archive import/export.
 
 ## Development
 
