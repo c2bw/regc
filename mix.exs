@@ -1,7 +1,7 @@
 defmodule Regc.MixProject do
   use Mix.Project
 
-  @version "0.0.1"
+  @version "0.0.2"
   @url "https://github.com/c2bw/regc"
   @description "Verified OCI/Docker registry client library for Elixir"
 
