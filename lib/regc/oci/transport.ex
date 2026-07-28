@@ -34,6 +34,7 @@ defmodule Regc.Oci.Transport do
     :invalid_chunk_size,
     :invalid_chunk_terminator,
     :invalid_body_length,
+    :deadline_exceeded,
     :non_replayable_body,
     :request_body_suspended,
     :unsupported_protocol_switch,

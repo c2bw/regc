@@ -23,4 +23,8 @@ defmodule Regc.Oci.Transport.Http.Socket do
   @spec close(t()) :: :ok
   def close({:tcp, socket}), do: :gen_tcp.close(socket)
   def close({:ssl, socket}), do: :ssl.close(socket)
+
+  @spec controlling_process(t(), pid()) :: :ok | {:error, term()}
+  def controlling_process({:tcp, socket}, pid), do: :gen_tcp.controlling_process(socket, pid)
+  def controlling_process({:ssl, socket}, pid), do: :ssl.controlling_process(socket, pid)
 end

@@ -2,8 +2,8 @@ defmodule Regc.Oci.Registry.TransportPolicy do
   @moduledoc false
 
   alias Regc.Oci.{Error, Options, Reference}
-  alias Regc.Oci.Registry.{ResponsePolicy, Subject}
-  alias Regc.Oci.Transport.{Adapter, Failure, Request, Response}
+  alias Regc.Oci.Registry.{ResponsePolicy, Retry, Subject}
+  alias Regc.Oci.Transport.{Failure, Request, Response}
 
   @spec request(Request.t(), Options.t(), Reference.t(), Subject.t()) ::
           {:ok, Response.t()} | {:error, Error.t()}
@@ -16,7 +16,7 @@ defmodule Regc.Oci.Registry.TransportPolicy do
         %Subject{} = subject,
         policy_options \\ []
       ) do
-    case Adapter.request(request, options) do
+    case Retry.request(request, options) do
       {:ok, %Response{} = response} ->
         {:ok, response}
 

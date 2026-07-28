@@ -22,7 +22,7 @@ defmodule Regc.Oci.Transport.Response do
 
   @type t :: %__MODULE__{
           status: non_neg_integer(),
-          body: binary() | Enumerable.t(),
+          body: binary() | Regc.Oci.Transport.Reader.t(),
           headers: %{optional(String.t()) => String.t()},
           request_url: String.t() | nil,
           source_address: Regc.Oci.Transport.Address.address() | nil,

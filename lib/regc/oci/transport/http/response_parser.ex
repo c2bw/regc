@@ -1,7 +1,7 @@
 defmodule Regc.Oci.Transport.Http.ResponseParser do
   @moduledoc false
 
-  alias Regc.Oci.Transport.{Request, Response}
+  alias Regc.Oci.Transport.{Reader, Request, Response}
   alias Regc.Oci.Transport.Http.{BodyReader, Deadline, HeadReader, Socket}
 
   @max_informational_responses 16
@@ -18,10 +18,29 @@ defmodule Regc.Oci.Transport.Http.ResponseParser do
   @spec read(socket(), Request.method(), non_neg_integer() | :infinity, deadline()) ::
           {:ok, Response.t()} | {:error, term()}
   def read(socket, method, max_bytes, deadline) do
-    read(socket, method, max_bytes, deadline, @max_informational_responses)
+    case read_response(socket, method, {:buffer, max_bytes}, deadline) do
+      {:ok, response, _disposition} -> {:ok, response}
+      {:error, _reason} = error -> error
+    end
   end
 
-  defp read(socket, method, max_bytes, deadline, informational_left) do
+  @spec read_response(
+          socket(),
+          Request.method(),
+          Request.response_mode(),
+          deadline()
+        ) :: {:ok, Response.t(), :close | :transferred} | {:error, term()}
+  def read_response(socket, method, response_mode, deadline) do
+    read_response(
+      socket,
+      method,
+      response_mode,
+      deadline,
+      @max_informational_responses
+    )
+  end
+
+  defp read_response(socket, method, response_mode, deadline, informational_left) do
     with {:ok, status, headers} <- HeadReader.read(socket, deadline) do
       cond do
         status == 101 ->
@@ -31,16 +50,38 @@ defmodule Regc.Oci.Transport.Http.ResponseParser do
           {:error, :too_many_informational_responses}
 
         status in 100..199 ->
-          read(socket, method, max_bytes, deadline, informational_left - 1)
+          read_response(
+            socket,
+            method,
+            response_mode,
+            deadline,
+            informational_left - 1
+          )
 
         response_body?(method, status) ->
-          with {:ok, body} <- BodyReader.read(socket, headers, max_bytes, deadline) do
-            {:ok, %Response{status: status, headers: headers, body: body}}
-          end
+          read_body(socket, status, headers, response_mode, deadline)
 
         true ->
-          {:ok, %Response{status: status, headers: headers, body: ""}}
+          {:ok, %Response{status: status, headers: headers, body: ""}, :close}
       end
+    end
+  end
+
+  defp read_body(socket, status, headers, {:buffer, max_bytes}, deadline) do
+    with {:ok, body} <- BodyReader.read(socket, headers, max_bytes, deadline) do
+      {:ok, %Response{status: status, headers: headers, body: body}, :close}
+    end
+  end
+
+  defp read_body(socket, status, headers, :stream, deadline) do
+    with {:ok, reader, disposition} <- Reader.open(socket, headers, deadline) do
+      {:ok,
+       %Response{
+         status: status,
+         headers: headers,
+         body: reader,
+         close: fn -> Reader.close(reader) end
+       }, disposition}
     end
   end
 

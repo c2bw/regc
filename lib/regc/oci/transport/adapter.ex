@@ -2,7 +2,7 @@ defmodule Regc.Oci.Transport.Adapter do
   @moduledoc false
 
   alias Regc.Oci.Options
-  alias Regc.Oci.Transport.{Failure, Request, Response}
+  alias Regc.Oci.Transport.{Failure, Reader, Request, Response}
 
   @spec request(Request.t(), Options.t()) ::
           {:ok, Response.t()} | {:error, Failure.t()}
@@ -60,7 +60,9 @@ defmodule Regc.Oci.Transport.Adapter do
        headers: headers,
        body: "",
        request_url: Map.get(response, :request_url),
-       source_address: Map.get(response, :source_address)
+       source_address: Map.get(response, :source_address),
+       close: Map.get(response, :close),
+       metadata: Map.get(response, :metadata, %{})
      }}
   end
 
@@ -73,7 +75,8 @@ defmodule Regc.Oci.Transport.Adapter do
 
   @spec normalize_response(term()) :: {:ok, Response.t()} | :error
   def normalize_response(%Response{status: status, body: body, headers: headers} = response)
-      when is_integer(status) and status >= 0 and is_binary(body) do
+      when is_integer(status) and status >= 0 and
+             (is_binary(body) or is_struct(body, Reader)) do
     case normalize_headers(headers) do
       {:ok, normalized} -> {:ok, %{response | headers: normalized}}
       :error -> :error
@@ -81,10 +84,23 @@ defmodule Regc.Oci.Transport.Adapter do
   end
 
   def normalize_response(%{status: status, body: body} = response)
-      when is_integer(status) and status >= 0 and is_binary(body) do
+      when is_integer(status) and status >= 0 and
+             (is_binary(body) or is_struct(body, Reader)) do
     case normalize_headers(Map.get(response, :headers, %{})) do
-      {:ok, headers} -> {:ok, %Response{status: status, body: body, headers: headers}}
-      :error -> :error
+      {:ok, headers} ->
+        {:ok,
+         %Response{
+           status: status,
+           body: body,
+           headers: headers,
+           request_url: Map.get(response, :request_url),
+           source_address: Map.get(response, :source_address),
+           close: Map.get(response, :close),
+           metadata: Map.get(response, :metadata, %{})
+         }}
+
+      :error ->
+        :error
     end
   end
 

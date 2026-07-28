@@ -57,6 +57,24 @@ defmodule Regc.Oci.Options do
       context: :fetch,
       message: "max_redirects must be a non-negative integer"
     },
+    max_retries: %{
+      default: 2,
+      rule: :non_negative,
+      context: :fetch,
+      message: "max_retries must be a non-negative integer"
+    },
+    retry_backoff: %{
+      default: 100,
+      rule: :non_negative,
+      context: :fetch,
+      message: "retry_backoff must be a non-negative integer"
+    },
+    retry_max_delay: %{
+      default: 5_000,
+      rule: :non_negative,
+      context: :fetch,
+      message: "retry_max_delay must be a non-negative integer"
+    },
     resolver: %{
       default: nil,
       rule: :resolver,
@@ -93,8 +111,11 @@ defmodule Regc.Oci.Options do
           max_index_manifests: non_neg_integer(),
           max_manifest_bytes: non_neg_integer(),
           max_redirects: non_neg_integer(),
+          max_retries: non_neg_integer(),
           platform: term(),
           resolver: function() | nil,
+          retry_backoff: non_neg_integer(),
+          retry_max_delay: non_neg_integer(),
           timeout: option_timeout(),
           transport: function() | module() | nil,
           transport_options: keyword()

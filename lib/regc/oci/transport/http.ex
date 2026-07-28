@@ -29,7 +29,7 @@ defmodule Regc.Oci.Transport.Http do
   @impl Regc.Oci.Transport
   def request(%Request{method: method} = request, %Options{} = options)
       when method in @methods do
-    with {:ok, max_body_bytes} <- buffered_response_limit(request) do
+    with {:ok, response_mode} <- response_mode(request) do
       deadline = Deadline.new(options.timeout)
       visited = MapSet.new([request.url])
 
@@ -40,7 +40,7 @@ defmodule Regc.Oci.Transport.Http do
         visited,
         deadline,
         request.resolved_addresses,
-        max_body_bytes
+        response_mode
       )
     end
   end
@@ -55,7 +55,7 @@ defmodule Regc.Oci.Transport.Http do
          visited,
          deadline,
          resolved_addresses,
-         max_body_bytes
+         response_mode
        ) do
     with {:ok, uri} <- RequestEncoder.parse_url(request.url),
          {:ok, prepared_body} <- RequestBody.prepare(request),
@@ -69,7 +69,7 @@ defmodule Regc.Oci.Transport.Http do
              addresses,
              options,
              deadline,
-             max_body_bytes
+             response_mode
            ) do
       resolve_addresses = fn host ->
         Connector.resolve(host, options, nil, deadline)
@@ -92,7 +92,7 @@ defmodule Regc.Oci.Transport.Http do
             next_visited,
             deadline,
             target_addresses,
-            max_body_bytes
+            response_mode
           )
 
         {:ok, %Response{} = response} ->
@@ -116,38 +116,82 @@ defmodule Regc.Oci.Transport.Http do
          addresses,
          options,
          deadline,
-         max_body_bytes
+         response_mode
        ) do
     case Connector.open(uri, addresses, options, deadline) do
       {:ok, socket, address} ->
-        try do
-          with :ok <-
-                 Connector.send(
-                   socket,
-                   RequestEncoder.encode(request, uri, prepared_body.headers),
-                   deadline
-                 ),
-               :ok <- RequestBody.send(socket, prepared_body, deadline),
-               {:ok, response} <-
-                 ResponseParser.read(socket, request.method, max_body_bytes, deadline) do
-            {:ok, response, address}
-          end
-        after
-          Socket.close(socket)
-        end
+        perform_on_socket(
+          socket,
+          address,
+          request,
+          prepared_body,
+          uri,
+          deadline,
+          response_mode
+        )
 
       {:error, reason} ->
         {:error, reason}
     end
   end
 
-  defp buffered_response_limit(%Request{} = request) do
+  defp perform_on_socket(
+         socket,
+         address,
+         request,
+         prepared_body,
+         uri,
+         deadline,
+         response_mode
+       ) do
+    result =
+      try do
+        with :ok <-
+               Connector.send(
+                 socket,
+                 RequestEncoder.encode(request, uri, prepared_body.headers),
+                 deadline
+               ),
+             :ok <- RequestBody.send(socket, prepared_body, deadline) do
+          ResponseParser.read_response(
+            socket,
+            request.method,
+            response_mode,
+            deadline
+          )
+        end
+      rescue
+        cause ->
+          Socket.close(socket)
+          reraise cause, __STACKTRACE__
+      catch
+        kind, cause ->
+          Socket.close(socket)
+          :erlang.raise(kind, cause, __STACKTRACE__)
+      end
+
+    case result do
+      {:ok, response, :transferred} ->
+        {:ok, response, address}
+
+      {:ok, response, :close} ->
+        Socket.close(socket)
+        {:ok, response, address}
+
+      {:error, _reason} = error ->
+        Socket.close(socket)
+        error
+    end
+  end
+
+  defp response_mode(%Request{} = request) do
     case Request.response_mode(request) do
       {:buffer, max_bytes} ->
-        with :ok <- validate_max_body_bytes(max_bytes), do: {:ok, max_bytes}
+        with :ok <- validate_max_body_bytes(max_bytes),
+             do: {:ok, {:buffer, max_bytes}}
 
       :stream ->
-        {:error, {:unsupported_response_mode, :stream}}
+        {:ok, :stream}
 
       _other ->
         {:error, {:invalid_request, :response_mode}}
