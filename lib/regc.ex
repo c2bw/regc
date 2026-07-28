@@ -10,6 +10,7 @@ defmodule Regc do
   configuration. Inspecting an index requires an explicit platform.
   """
 
+  alias Regc.Client
   alias Regc.Oci.{Error, Image}
 
   @doc """
@@ -27,7 +28,19 @@ defmodule Regc do
   """
   @spec check_image(String.t(), keyword()) ::
           {:ok, Image.Resolved.t()} | {:error, Error.t()}
-  defdelegate check_image(reference, opts \\ []), to: Regc.Oci.Client, as: :check
+  def check_image(reference, opts \\ [])
+
+  def check_image(%Client{} = client, reference),
+    do: check_image(client, reference, [])
+
+  def check_image(reference, opts),
+    do: Regc.Oci.Client.check(reference, opts)
+
+  @spec check_image(Client.t(), String.t(), keyword()) ::
+          {:ok, Image.Resolved.t()} | {:error, Error.t()}
+  def check_image(%Client{} = client, reference, opts) do
+    Regc.Oci.Client.check(reference, Client.option_keyword(client, opts))
+  end
 
   @doc """
   Checks an image and returns its decoded, verified configuration.
@@ -41,12 +54,36 @@ defmodule Regc do
   """
   @spec inspect_image(String.t(), keyword()) ::
           {:ok, Image.Resolved.t()} | {:error, Error.t()}
-  defdelegate inspect_image(reference, opts \\ []), to: Regc.Oci.Client
+  def inspect_image(reference, opts \\ [])
+
+  def inspect_image(%Client{} = client, reference),
+    do: inspect_image(client, reference, [])
+
+  def inspect_image(reference, opts),
+    do: Regc.Oci.Client.inspect_image(reference, opts)
+
+  @spec inspect_image(Client.t(), String.t(), keyword()) ::
+          {:ok, Image.Resolved.t()} | {:error, Error.t()}
+  def inspect_image(%Client{} = client, reference, opts) do
+    Regc.Oci.Client.inspect_image(reference, Client.option_keyword(client, opts))
+  end
 
   @doc """
   Returns the image creation timestamp.
   """
   @spec image_created(String.t(), keyword()) ::
           {:ok, String.t() | nil} | {:error, Error.t()}
-  defdelegate image_created(reference, opts \\ []), to: Regc.Oci.Client
+  def image_created(reference, opts \\ [])
+
+  def image_created(%Client{} = client, reference),
+    do: image_created(client, reference, [])
+
+  def image_created(reference, opts),
+    do: Regc.Oci.Client.image_created(reference, opts)
+
+  @spec image_created(Client.t(), String.t(), keyword()) ::
+          {:ok, String.t() | nil} | {:error, Error.t()}
+  def image_created(%Client{} = client, reference, opts) do
+    Regc.Oci.Client.image_created(reference, Client.option_keyword(client, opts))
+  end
 end
