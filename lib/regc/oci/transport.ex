@@ -7,9 +7,14 @@ defmodule Regc.Oci.Transport do
   handles registry status codes and bearer authentication around the
   transport.
 
-  Implementations should enforce `request.max_body_bytes` while reading the
-  response, use the configured timeouts, and apply equivalent redirect and
-  network-target protections if they follow redirects themselves.
+  Implementations should honor the request body and response mode, use the
+  configured timeouts, and apply equivalent redirect and network-target
+  protections if they follow redirects themselves. A transport that retries
+  or redirects a request must respect body replayability.
+
+  Existing transports may continue reading `request.max_body_bytes` during the
+  compatibility period. `Regc.Oci.Transport.Request.response_mode/1` resolves
+  both forms.
   """
 
   alias Regc.Oci.Options
