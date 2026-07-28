@@ -41,11 +41,17 @@ defmodule Regc.Oci.Registry.ResponsePolicy do
   defp status_error(403, %Subject{kind: :config}),
     do: {:denied, "registry denied access to the config blob", false}
 
+  defp status_error(403, %Subject{kind: :blob}),
+    do: {:denied, "registry denied access to the blob", false}
+
   defp status_error(404, %Subject{kind: :manifest}),
     do: {:manifest_not_found, "image manifest was not found", false}
 
   defp status_error(404, %Subject{kind: :config}),
     do: {:blob_not_found, "image config blob was not found", false}
+
+  defp status_error(404, %Subject{kind: :blob}),
+    do: {:blob_not_found, "blob was not found", false}
 
   defp status_error(status, _subject) when status in [408, 429] or status >= 500,
     do: {:registry_error, "registry returned HTTP #{status}", true}

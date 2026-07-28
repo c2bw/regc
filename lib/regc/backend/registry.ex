@@ -4,14 +4,17 @@ defmodule Regc.Backend.Registry do
   @behaviour Regc.Backend
 
   alias Regc.{Client, Error}
+  alias Regc.Blob.Metadata, as: BlobMetadata
+  alias Regc.Blob.Reader, as: BlobReader
   alias Regc.Manifest.Metadata, as: ManifestMetadata
-  alias Regc.Oci.{Descriptor, Digest, Manifest, MediaType, Platform, Reference}
+  alias Regc.Oci.{Content, Descriptor, Digest, Manifest, MediaType, Platform, Reference}
   alias Regc.Oci.Registry.{Authority, Fetch, RequestBuilder, Retry}
-  alias Regc.Oci.Transport.{Failure, Request, Response}
+  alias Regc.Oci.Transport.{Failure, Reader, Request, Response}
   alias Regc.Oci.Transport.Http.Syntax
   alias Regc.Registry.{Metadata, Ping}
 
   @manifest_head_options [:require_digest, :fallback, :platform_match]
+  @blob_options [:fallback, :max_inline_bytes]
   @ping_max_bytes 64 * 1024
 
   @impl Regc.Backend
@@ -87,10 +90,45 @@ defmodule Regc.Backend.Registry do
   def manifest_delete(_client, _reference, _opts), do: unsupported(:manifest_delete)
 
   @impl Regc.Backend
-  def blob_get(_client, _repository, _descriptor, _opts), do: unsupported(:blob_get)
+  def blob_get(%Client{} = client, repository, descriptor, opts) when is_list(opts) do
+    {blob_opts, transport_opts} = Keyword.split(opts, @blob_options)
+    max_inline_bytes = Keyword.get(blob_opts, :max_inline_bytes, :infinity)
+
+    with :ok <- validate_max_inline_bytes(max_inline_bytes),
+         {:ok, options} <- client_options(client, transport_opts),
+         {:ok, repository} <- normalize_repository(repository, options),
+         {:ok, descriptor} <- normalize_descriptor(descriptor, max_inline_bytes) do
+      case descriptor.data do
+        data when is_binary(data) ->
+          inline_blob(repository, descriptor, data, max_inline_bytes)
+
+        nil ->
+          remote_blob(repository, descriptor, options)
+      end
+    end
+  end
 
   @impl Regc.Backend
-  def blob_head(_client, _repository, _descriptor, _opts), do: unsupported(:blob_head)
+  def blob_head(%Client{} = client, repository, descriptor, opts) when is_list(opts) do
+    {blob_opts, transport_opts} = Keyword.split(opts, @blob_options)
+
+    with :ok <- validate_blob_head_options(blob_opts),
+         {:ok, options} <- client_options(client, transport_opts),
+         {:ok, repository} <- normalize_repository(repository, options),
+         {:ok, descriptor} <- normalize_descriptor(descriptor, :infinity) do
+      if is_binary(descriptor.data) do
+        {:ok, inline_blob_metadata(repository, descriptor)}
+      else
+        head_blob(
+          client,
+          repository,
+          descriptor,
+          options,
+          Keyword.get(blob_opts, :fallback, true)
+        )
+      end
+    end
+  end
 
   @impl Regc.Backend
   def blob_put(_client, _repository, _source, _opts), do: unsupported(:blob_put)
@@ -112,6 +150,391 @@ defmodule Regc.Backend.Registry do
 
   @impl Regc.Backend
   def referrer_list(_client, _reference, _opts), do: unsupported(:referrer_list)
+
+  defp inline_blob(repository, descriptor, data, max_inline_bytes) do
+    case Content.decode_inline_source(data, descriptor, max_inline_bytes) do
+      {:ok, bytes} ->
+        BlobReader.open(
+          bytes,
+          descriptor,
+          inline_blob_metadata(repository, descriptor)
+        )
+
+      {:error, reason} ->
+        inline_blob_error(reason, repository, descriptor, max_inline_bytes)
+    end
+  end
+
+  defp remote_blob(repository, descriptor, options) do
+    request =
+      repository
+      |> RequestBuilder.blob(descriptor, :infinity, :get)
+      |> Map.put(:response_mode, :stream)
+
+    case Fetch.request_raw(request, options, repository, {:blob, descriptor.digest}) do
+      {:ok, %Response{status: 200} = response} ->
+        with {:ok, metadata} <-
+               blob_metadata(response, repository, descriptor, request, :blob_get),
+             {:ok, source} <- blob_source(response, repository, descriptor, request),
+             {:ok, reader} <- BlobReader.open(source, descriptor, metadata) do
+          {:ok, reader}
+        else
+          {:error, %Error{} = error} ->
+            close_response(response)
+            {:error, error}
+        end
+
+      {:ok, %Response{} = response} ->
+        close_response(response)
+        status_error(:blob_get, request, response, repository, descriptor.digest)
+
+      {:error, %Regc.Oci.Error{} = error} ->
+        {:error,
+         Error.from_oci(error,
+           operation: :blob_get,
+           method: :get,
+           url: request.url
+         )}
+    end
+  end
+
+  defp head_blob(client, repository, descriptor, options, fallback) do
+    if head_disabled?(client, repository.registry) do
+      if fallback,
+        do: get_blob_metadata(repository, descriptor, options),
+        else: blob_head_unsupported(repository, descriptor, nil)
+    else
+      request = RequestBuilder.blob(repository, descriptor, 0, :head)
+
+      case Fetch.request_raw(request, options, repository, {:blob, descriptor.digest}) do
+        {:ok, %Response{status: 200} = response} ->
+          blob_metadata(response, repository, descriptor, request, :blob_head)
+
+        {:ok, %Response{status: status}} when status in [405, 501] ->
+          if fallback,
+            do: get_blob_metadata(repository, descriptor, options),
+            else: blob_head_unsupported(repository, descriptor, status)
+
+        {:ok, %Response{} = response} ->
+          status_error(:blob_head, request, response, repository, descriptor.digest)
+
+        {:error, %Regc.Oci.Error{} = error} ->
+          {:error,
+           Error.from_oci(error,
+             operation: :blob_head,
+             method: :head,
+             url: request.url
+           )}
+      end
+    end
+  end
+
+  defp get_blob_metadata(repository, descriptor, options) do
+    request =
+      repository
+      |> RequestBuilder.blob(descriptor, :infinity, :get)
+      |> Map.put(:response_mode, :stream)
+
+    case Fetch.request_raw(request, options, repository, {:blob, descriptor.digest}) do
+      {:ok, %Response{status: 200} = response} ->
+        result = blob_metadata(response, repository, descriptor, request, :blob_head)
+        close_response(response)
+        result
+
+      {:ok, %Response{} = response} ->
+        close_response(response)
+        status_error(:blob_head, request, response, repository, descriptor.digest)
+
+      {:error, %Regc.Oci.Error{} = error} ->
+        {:error,
+         Error.from_oci(error,
+           operation: :blob_head,
+           method: :get,
+           url: request.url
+         )}
+    end
+  end
+
+  defp blob_metadata(response, repository, descriptor, request, operation) do
+    header_digest = Map.get(response.headers, "docker-content-digest")
+
+    with :ok <-
+           validate_blob_header_digest(
+             header_digest,
+             descriptor,
+             repository,
+             request,
+             operation
+           ),
+         {:ok, header_size} <-
+           blob_content_length(
+             response.headers,
+             descriptor,
+             repository,
+             request,
+             operation
+           ) do
+      {:ok,
+       %BlobMetadata{
+         repository: repository,
+         digest: header_digest || descriptor.digest,
+         size: header_size || descriptor.size,
+         media_type: content_type(response.headers) || descriptor.media_type,
+         status: response.status,
+         headers: response.headers,
+         metadata: Metadata.from_headers(response.headers)
+       }}
+    end
+  end
+
+  defp blob_source(
+         %Response{body: %Reader{} = reader},
+         _repository,
+         _descriptor,
+         _request
+       ),
+       do: {:ok, reader}
+
+  defp blob_source(
+         %Response{body: body} = response,
+         _repository,
+         _descriptor,
+         _request
+       )
+       when is_binary(body) do
+    close_response(response)
+    {:ok, body}
+  end
+
+  defp blob_source(_response, repository, descriptor, request) do
+    Error.result(
+      :blob_get,
+      :invalid_response,
+      "transport returned an invalid streaming response",
+      operation: :blob_get,
+      method: :get,
+      url: request.url,
+      reference: repository,
+      digest: descriptor.digest
+    )
+  end
+
+  defp inline_blob_metadata(repository, descriptor) do
+    %BlobMetadata{
+      repository: repository,
+      digest: descriptor.digest,
+      size: descriptor.size,
+      media_type: descriptor.media_type,
+      status: nil,
+      headers: %{},
+      metadata: Metadata.from_headers(%{})
+    }
+  end
+
+  defp normalize_repository(%Reference{} = repository, _options), do: {:ok, repository}
+
+  defp normalize_repository(repository, options) when is_binary(repository) do
+    parseable = ensure_repository_selector(repository)
+
+    case Reference.parse(parseable, options) do
+      {:ok, parsed} ->
+        {:ok, %{parsed | tag: nil, digest: nil, original: repository}}
+
+      {:error, %Regc.Oci.Error{} = error} ->
+        {:error, Error.from_oci(error)}
+    end
+  end
+
+  defp normalize_repository(repository, _options) do
+    Error.result(
+      :reference,
+      :invalid_reference,
+      "repository must be a string or reference",
+      reference: repository
+    )
+  end
+
+  defp ensure_repository_selector(repository) do
+    unqualified =
+      case String.split(repository, "://", parts: 2) do
+        [_scheme, rest] -> rest
+        [rest] -> rest
+      end
+
+    last_component = unqualified |> String.split("/") |> List.last()
+
+    if String.contains?(repository, "@") or String.contains?(last_component, ":"),
+      do: repository,
+      else: repository <> ":latest"
+  end
+
+  defp normalize_descriptor(%Descriptor{} = descriptor, _max_inline_bytes),
+    do: {:ok, descriptor}
+
+  defp normalize_descriptor(descriptor, max_inline_bytes) when is_map(descriptor) do
+    case Descriptor.from_map(descriptor, max_data_bytes: max_inline_bytes) do
+      {:ok, parsed} ->
+        {:ok, parsed}
+
+      {:error, reason} ->
+        Error.result(
+          :blob,
+          :invalid_descriptor,
+          "blob descriptor is invalid",
+          cause: reason
+        )
+    end
+  end
+
+  defp normalize_descriptor(descriptor, _max_inline_bytes) do
+    Error.result(
+      :blob,
+      :invalid_descriptor,
+      "blob descriptor is invalid",
+      cause: descriptor
+    )
+  end
+
+  defp validate_blob_header_digest(nil, _descriptor, _repository, _request, _operation),
+    do: :ok
+
+  defp validate_blob_header_digest(digest, descriptor, repository, request, operation) do
+    case Digest.parse(digest) do
+      {:ok, _algorithm, _encoded} ->
+        if Digest.equal?(digest, descriptor.digest) do
+          :ok
+        else
+          Error.result(
+            operation,
+            :digest_mismatch,
+            "blob digest metadata disagrees with its descriptor",
+            operation: operation,
+            method: request.method,
+            url: request.url,
+            reference: repository,
+            digest: descriptor.digest,
+            details: %{
+              actual: digest,
+              expected: descriptor.digest,
+              source: :header
+            }
+          )
+        end
+
+      {:error, reason} ->
+        Error.result(
+          operation,
+          :invalid_digest,
+          "registry returned an invalid blob digest",
+          operation: operation,
+          method: request.method,
+          url: request.url,
+          reference: repository,
+          digest: descriptor.digest,
+          cause: reason
+        )
+    end
+  end
+
+  defp blob_content_length(headers, descriptor, repository, request, operation) do
+    case Syntax.parse_content_length(headers) do
+      {:ok, size} when size == descriptor.size ->
+        {:ok, size}
+
+      {:ok, size} ->
+        Error.result(
+          operation,
+          :size_mismatch,
+          "blob size metadata disagrees with its descriptor",
+          operation: operation,
+          method: request.method,
+          url: request.url,
+          reference: repository,
+          digest: descriptor.digest,
+          details: %{actual: size, expected: descriptor.size, source: :header}
+        )
+
+      :none ->
+        {:ok, nil}
+
+      :invalid ->
+        Error.result(
+          operation,
+          :invalid_response,
+          "registry returned an invalid Content-Length",
+          operation: operation,
+          method: request.method,
+          url: request.url,
+          reference: repository,
+          digest: descriptor.digest
+        )
+    end
+  end
+
+  defp validate_blob_head_options(opts) do
+    if is_boolean(Keyword.get(opts, :fallback, true)),
+      do: :ok,
+      else: Error.result(:blob_head, :invalid_option, "fallback must be a boolean")
+  end
+
+  defp validate_max_inline_bytes(:infinity), do: :ok
+
+  defp validate_max_inline_bytes(value) when is_integer(value) and value >= 0,
+    do: :ok
+
+  defp validate_max_inline_bytes(_value) do
+    Error.result(
+      :blob_get,
+      :invalid_option,
+      "max_inline_bytes must be a non-negative integer or :infinity"
+    )
+  end
+
+  defp inline_blob_error(reason, repository, descriptor, max_inline_bytes) do
+    {code, message, details} =
+      case reason do
+        :invalid_data ->
+          {:invalid_blob, "inline blob data is not valid Base64", %{}}
+
+        :invalid_data_limit ->
+          {:invalid_option, "max_inline_bytes is invalid", %{}}
+
+        {:data_too_large, details} ->
+          {:blob_too_large, "inline blob exceeds the configured byte limit", details}
+
+        {:size_mismatch, details} ->
+          {:size_mismatch, "inline blob size does not match its descriptor", details}
+
+        {:digest_mismatch, details} ->
+          {:digest_mismatch, "inline blob digest does not match its descriptor", details}
+      end
+
+    Error.result(:blob_verify, code, message,
+      reference: repository,
+      digest: descriptor.digest,
+      details: Map.put(Map.new(details), :limit, max_inline_bytes)
+    )
+  end
+
+  defp blob_head_unsupported(repository, descriptor, status) do
+    Error.result(
+      :blob_head,
+      :head_unsupported,
+      "registry does not support blob HEAD",
+      operation: :blob_head,
+      method: :head,
+      reference: repository,
+      digest: descriptor.digest,
+      status: status
+    )
+  end
+
+  defp close_response(%Response{close: close}) when is_function(close, 0) do
+    _ = close.()
+    :ok
+  end
+
+  defp close_response(_response), do: :ok
 
   defp resolve_head(
          client,
@@ -497,12 +920,26 @@ defmodule Regc.Backend.Registry do
   defp status_error(operation, request, response, reference, digest) do
     {code, message, retryable?} =
       case response.status do
-        401 -> {:unauthorized, "registry authentication is required", false}
-        403 -> {:denied, "registry denied the request", false}
-        404 -> {:manifest_not_found, "manifest was not found", false}
-        429 -> {:rate_limited, "registry rate limit was exceeded", true}
-        status when status >= 500 -> {:registry_error, "registry returned HTTP #{status}", true}
-        status -> {:registry_error, "registry returned HTTP #{status}", false}
+        401 ->
+          {:unauthorized, "registry authentication is required", false}
+
+        403 ->
+          {:denied, "registry denied the request", false}
+
+        404 when operation in [:blob_get, :blob_head] ->
+          {:blob_not_found, "blob was not found", false}
+
+        404 ->
+          {:manifest_not_found, "manifest was not found", false}
+
+        429 ->
+          {:rate_limited, "registry rate limit was exceeded", true}
+
+        status when status >= 500 ->
+          {:registry_error, "registry returned HTTP #{status}", true}
+
+        status ->
+          {:registry_error, "registry returned HTTP #{status}", false}
       end
 
     Error.result(operation, code, message,

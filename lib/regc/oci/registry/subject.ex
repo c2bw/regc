@@ -25,9 +25,9 @@ defmodule Regc.Oci.Registry.Subject do
     :request_failed_message
   ]
 
-  @type input :: :manifest | {:config, String.t()}
+  @type input :: :manifest | {:config, String.t()} | {:blob, String.t()}
   @type t :: %__MODULE__{
-          kind: :manifest | :config,
+          kind: :manifest | :config | :blob,
           digest: String.t() | nil,
           fetch_stage: atom(),
           verify_stage: atom(),
@@ -63,6 +63,20 @@ defmodule Regc.Oci.Registry.Subject do
       limit_option: :max_config_bytes,
       name: "config",
       request_failed_message: "config blob request failed"
+    }
+  end
+
+  def new({:blob, digest}) do
+    %__MODULE__{
+      kind: :blob,
+      digest: digest,
+      fetch_stage: :blob_fetch,
+      verify_stage: :blob_verify,
+      too_large_code: :blob_too_large,
+      invalid_content_code: :invalid_blob,
+      limit_option: :max_config_bytes,
+      name: "blob",
+      request_failed_message: "blob request failed"
     }
   end
 
