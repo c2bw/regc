@@ -17,7 +17,8 @@ defmodule Regc.Oci.Manifest do
     :config,
     layers: [],
     manifests: [],
-    headers: %{}
+    headers: %{},
+    metadata: %{}
   ]
 
   @type t :: %__MODULE__{
@@ -29,7 +30,8 @@ defmodule Regc.Oci.Manifest do
           config: Descriptor.t() | nil,
           layers: [Descriptor.t()],
           manifests: [Descriptor.t()],
-          headers: map()
+          headers: map(),
+          metadata: map()
         }
 
   @doc false

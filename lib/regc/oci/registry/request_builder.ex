@@ -4,30 +4,32 @@ defmodule Regc.Oci.Registry.RequestBuilder do
   alias Regc.Oci.{Descriptor, MediaType, Reference}
   alias Regc.Oci.Transport.Request
 
-  @spec manifest(Reference.t(), non_neg_integer()) :: Request.t()
-  def manifest(%Reference{} = reference, max_bytes) do
+  @spec manifest(Reference.t(), non_neg_integer(), Request.method()) :: Request.t()
+  def manifest(%Reference{} = reference, max_bytes, method \\ :get) do
     selector = reference |> Reference.selector() |> URI.encode_www_form()
 
     request(
       reference,
       "manifests/#{selector}",
       max_bytes,
-      Enum.join(MediaType.manifest_types(), ", ")
+      Enum.join(MediaType.manifest_types(), ", "),
+      method
     )
   end
 
-  @spec blob(Reference.t(), Descriptor.t(), non_neg_integer()) :: Request.t()
-  def blob(%Reference{} = reference, %Descriptor{} = descriptor, max_bytes) do
+  @spec blob(Reference.t(), Descriptor.t(), non_neg_integer(), Request.method()) :: Request.t()
+  def blob(%Reference{} = reference, %Descriptor{} = descriptor, max_bytes, method \\ :get) do
     digest = URI.encode_www_form(descriptor.digest)
-    request(reference, "blobs/#{digest}", max_bytes, descriptor.media_type)
+    request(reference, "blobs/#{digest}", max_bytes, descriptor.media_type, method)
   end
 
-  defp request(reference, endpoint, max_bytes, accept) do
+  defp request(reference, endpoint, max_bytes, accept, method) do
     %Request{
-      method: :get,
+      method: method,
       url:
         "#{reference.scheme}://#{registry_host(reference)}/v2/#{repository_path(reference)}/#{endpoint}",
       max_body_bytes: max_bytes,
+      response_mode: {:buffer, max_bytes},
       headers: [
         {"accept", accept},
         {"accept-encoding", "identity"},
@@ -36,13 +38,17 @@ defmodule Regc.Oci.Registry.RequestBuilder do
     }
   end
 
-  defp registry_host(%Reference{registry: registry})
-       when registry in ["docker.io", "index.docker.io"],
-       do: "registry-1.docker.io"
+  @doc false
+  @spec registry_host(Reference.t()) :: String.t()
+  def registry_host(%Reference{registry: registry})
+      when registry in ["docker.io", "index.docker.io"],
+      do: "registry-1.docker.io"
 
-  defp registry_host(%Reference{registry: registry}), do: registry
+  def registry_host(%Reference{registry: registry}), do: registry
 
-  defp repository_path(reference) do
+  @doc false
+  @spec repository_path(Reference.t()) :: String.t()
+  def repository_path(reference) do
     reference.repository
     |> String.split("/")
     |> Enum.map_join("/", &URI.encode_www_form/1)

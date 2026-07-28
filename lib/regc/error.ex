@@ -56,9 +56,9 @@ defmodule Regc.Error do
   end
 
   @doc false
-  @spec from_oci(Regc.Oci.Error.t()) :: t()
-  def from_oci(%Regc.Oci.Error{} = error) do
-    %__MODULE__{
+  @spec from_oci(Regc.Oci.Error.t(), keyword()) :: t()
+  def from_oci(%Regc.Oci.Error{} = error, opts \\ []) do
+    converted = %__MODULE__{
       stage: error.stage,
       code: error.code,
       message: error.message,
@@ -69,5 +69,7 @@ defmodule Regc.Error do
       cause: error.cause,
       details: error.details
     }
+
+    struct!(converted, Map.new(opts))
   end
 end
