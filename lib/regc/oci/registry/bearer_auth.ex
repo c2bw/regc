@@ -1,12 +1,18 @@
 defmodule Regc.Oci.Registry.BearerAuth do
   @moduledoc false
 
+  alias Regc.{Credential, Host}
   alias Regc.Oci.{Options, Reference}
-  alias Regc.Oci.Registry.{BearerChallenge, Subject, TransportPolicy}
+  alias Regc.Oci.Registry.{Auth, BearerChallenge, Subject, TransportPolicy}
   alias Regc.Oci.Registry.BearerAuth.RealmPolicy
   alias Regc.Oci.Transport.{Request, Response}
+  alias Regc.Registry.TokenCache
 
   @max_token_bytes 64 * 1024
+  @min_token_life_seconds 60
+  @token_expiry_buffer_ms 5_000
+  @client_id "regc"
+  @action_order [:pull, :push, :delete]
 
   @spec authenticate(Response.t(), Request.t(), Options.t(), Reference.t(), Subject.t()) ::
           {:ok, Response.t()} | {:error, Regc.Oci.Error.t()}
@@ -19,22 +25,19 @@ defmodule Regc.Oci.Registry.BearerAuth do
       ) do
     case challenge(headers) do
       {:ok, challenge} ->
-        with {:ok, token_request} <-
-               token_request(challenge, response, request, options, reference, subject),
-             {:ok, token_response} <-
-               TransportPolicy.request(
-                 token_request,
+        with {:ok, credential} <- credential(options, reference, subject),
+             {:ok, context} <-
+               context(
+                 challenge,
+                 credential,
+                 response,
+                 request,
                  options,
                  reference,
-                 subject,
-                 body_too_large: fn details ->
-                   token_too_large(reference, subject, details)
-                 end
-               ),
-             {:ok, token} <- decode_token(token_response, reference, subject) do
-          request
-          |> authorize(token)
-          |> TransportPolicy.request(options, reference, subject)
+                 subject
+               ) do
+          close_response(response)
+          authenticate_context(context, request, options, reference, subject)
         end
 
       :error ->
@@ -51,35 +54,118 @@ defmodule Regc.Oci.Registry.BearerAuth do
       ),
       do: {:ok, response}
 
-  defp challenge(headers) when is_map(headers) do
-    headers
-    |> Map.get("www-authenticate")
-    |> BearerChallenge.parse()
+  defp authenticate_context(context, request, options, reference, subject) do
+    case TokenCache.get(options.client_state, context.cache_key) do
+      {:ok, token} ->
+        request_with_token(token, true, context, request, options, reference, subject)
+
+      {:stale, token} ->
+        with {:ok, fresh} <-
+               request_token(context, token.refresh_token, options, reference, subject) do
+          request_with_token(fresh, false, context, request, options, reference, subject)
+        end
+
+      :miss ->
+        with {:ok, token} <- request_token(context, nil, options, reference, subject) do
+          request_with_token(token, false, context, request, options, reference, subject)
+        end
+    end
   end
 
-  defp challenge(_headers), do: :error
+  defp request_with_token(
+         token,
+         cached?,
+         context,
+         request,
+         options,
+         reference,
+         subject
+       ) do
+    result =
+      request
+      |> Auth.authorize("Bearer " <> token.token)
+      |> TransportPolicy.request(options, reference, subject)
 
-  defp token_request(challenge, response, request, options, reference, subject) do
+    case {cached?, result} do
+      {true, {:ok, %Response{status: 401} = response}} ->
+        close_response(response)
+        TokenCache.delete(options.client_state, context.cache_key)
+
+        with {:ok, fresh} <-
+               request_token(context, token.refresh_token, options, reference, subject) do
+          request
+          |> Auth.authorize("Bearer " <> fresh.token)
+          |> TransportPolicy.request(options, reference, subject)
+        end
+
+      _other ->
+        result
+    end
+  end
+
+  defp request_token(context, stale_refresh_token, options, reference, subject) do
+    refresh_token = stale_refresh_token || context.credential.refresh_token
+
+    result =
+      if is_binary(refresh_token) do
+        context
+        |> post_token_request(refresh_token)
+        |> exchange_token(context, options, reference, subject)
+      else
+        context
+        |> get_token_request()
+        |> exchange_token(context, options, reference, subject)
+      end
+
+    case result do
+      {:error, %Regc.Oci.Error{status: 401}}
+      when is_binary(context.credential.username) and is_binary(context.credential.password) ->
+        context
+        |> get_token_request()
+        |> exchange_token(context, options, reference, subject)
+
+      other ->
+        other
+    end
+  end
+
+  defp exchange_token(request, context, options, reference, subject) do
+    with {:ok, response} <-
+           TransportPolicy.request(
+             request,
+             options,
+             reference,
+             subject,
+             body_too_large: fn details ->
+               token_too_large(reference, subject, details)
+             end
+           ),
+         {:ok, token} <- decode_token(response, reference, subject) do
+      TokenCache.put(options.client_state, context.cache_key, token)
+      {:ok, token}
+    end
+  end
+
+  defp context(challenge, credential, response, request, options, reference, subject) do
     with {:ok, uri, resolved_addresses} <-
            RealmPolicy.validate(challenge.realm, response, request, options) do
-      query =
-        %{"scope" => scope(reference, subject)}
-        |> maybe_put("service", challenge.service)
-        |> URI.encode_query()
-
-      uri = %{uri | query: append_query(uri.query, query)}
+      scopes = scopes(reference, subject, options.auth_actions)
 
       {:ok,
-       %Request{
-         method: :get,
-         url: URI.to_string(uri),
-         max_body_bytes: @max_token_bytes,
+       %{
+         cache_key:
+           TokenCache.key(
+             URI.to_string(uri),
+             challenge.service,
+             credential,
+             scopes
+           ),
+         challenge: challenge,
+         credential: credential,
+         host_config: Host.endpoint_config(options.host_configs, uri),
          resolved_addresses: resolved_addresses,
-         headers: [
-           {"accept", "application/json"},
-           {"accept-encoding", "identity"},
-           {"user-agent", Regc.Oci.Transport.user_agent()}
-         ]
+         scopes: scopes,
+         uri: uri
        }}
     else
       {:error, :unsafe_realm} ->
@@ -97,18 +183,129 @@ defmodule Regc.Oci.Registry.BearerAuth do
     end
   end
 
-  defp maybe_put(parameters, _name, nil), do: parameters
-  defp maybe_put(parameters, name, value), do: Map.put(parameters, name, value)
+  defp get_token_request(context) do
+    parameters =
+      [
+        {"client_id", @client_id},
+        {"service", context.challenge.service},
+        {"account", context.credential.username}
+      ] ++ Enum.map(context.scopes, &{"scope", &1})
 
-  defp append_query(nil, query), do: query
-  defp append_query("", query), do: query
-  defp append_query(existing, query), do: "#{existing}&#{query}"
+    query =
+      parameters
+      |> Enum.reject(fn {_name, value} -> is_nil(value) or value == "" end)
+      |> URI.encode_query()
 
-  defp scope(_reference, %Subject{kind: :catalog}), do: "registry:catalog:*"
-  defp scope(reference, _subject), do: "repository:#{reference.repository}:pull"
+    uri = %{context.uri | query: append_query(context.uri.query, query)}
 
-  defp decode_token(%Response{status: 200, body: body}, reference, subject)
-       when byte_size(body) > @max_token_bytes do
+    headers =
+      token_headers()
+      |> maybe_basic_header(context.credential)
+
+    %Request{
+      method: :get,
+      url: URI.to_string(uri),
+      max_body_bytes: @max_token_bytes,
+      response_mode: {:buffer, @max_token_bytes},
+      resolved_addresses: context.resolved_addresses,
+      metadata: token_request_metadata(context),
+      headers: headers
+    }
+  end
+
+  defp post_token_request(context, refresh_token) do
+    parameters =
+      [
+        {"client_id", @client_id},
+        {"service", context.challenge.service},
+        {"scope", Enum.join(context.scopes, " ")},
+        {"grant_type", "refresh_token"},
+        {"refresh_token", refresh_token}
+      ]
+      |> Enum.reject(fn {_name, value} -> is_nil(value) or value == "" end)
+
+    body = URI.encode_query(parameters)
+
+    %Request{
+      method: :post,
+      url: URI.to_string(context.uri),
+      body: {:iodata, body},
+      content_length: byte_size(body),
+      retry_policy: :never,
+      max_body_bytes: @max_token_bytes,
+      response_mode: {:buffer, @max_token_bytes},
+      resolved_addresses: context.resolved_addresses,
+      metadata: token_request_metadata(context),
+      headers: [
+        {"content-type", "application/x-www-form-urlencoded; charset=utf-8"}
+        | token_headers()
+      ]
+    }
+  end
+
+  defp token_headers do
+    [
+      {"accept", "application/json"},
+      {"accept-encoding", "identity"},
+      {"user-agent", Regc.Oci.Transport.user_agent()}
+    ]
+  end
+
+  defp maybe_basic_header(headers, %Credential{username: username, password: password})
+       when is_binary(username) and is_binary(password) do
+    [{"authorization", "Basic " <> Base.encode64(username <> ":" <> password)} | headers]
+  end
+
+  defp maybe_basic_header(headers, _credential), do: headers
+
+  defp token_request_metadata(%{host_config: %Host{} = host}),
+    do: %{regc_host: host, logical_registry: host.name}
+
+  defp token_request_metadata(_context), do: %{}
+
+  defp credential(options, reference, subject) do
+    case Credential.fetch(options.credentials, Host.credential_name(reference)) do
+      {:ok, %Credential{} = credential} ->
+        {:ok, credential}
+
+      :none ->
+        {:ok, %Credential{}}
+
+      {:error, reason} ->
+        Subject.fetch_error(
+          subject,
+          :unauthorized,
+          "registry credential lookup failed",
+          reference,
+          cause: reason
+        )
+    end
+  end
+
+  defp challenge(headers) when is_map(headers) do
+    headers
+    |> Map.get("www-authenticate")
+    |> BearerChallenge.parse()
+  end
+
+  defp challenge(_headers), do: :error
+
+  defp scopes(_reference, %Subject{kind: :catalog}, _actions),
+    do: ["registry:catalog:*"]
+
+  defp scopes(reference, _subject, actions) do
+    normalized_actions =
+      @action_order
+      |> Enum.filter(&(&1 in actions))
+      |> Enum.map_join(",", &Atom.to_string/1)
+
+    ["repository:#{reference.repository}:#{normalized_actions}"]
+  end
+
+  defp decode_token(%Response{status: 200, body: body} = response, reference, subject)
+       when is_binary(body) and byte_size(body) > @max_token_bytes do
+    close_response(response)
+
     authentication_error(
       reference,
       subject,
@@ -117,43 +314,74 @@ defmodule Regc.Oci.Registry.BearerAuth do
     )
   end
 
-  defp decode_token(%Response{status: 200, body: body}, reference, subject) do
-    case JSON.decode(body) do
-      {:ok, document} when is_map(document) ->
-        token =
-          Enum.find(
-            [document["token"], document["access_token"]],
-            &valid_token?/1
+  defp decode_token(%Response{status: 200, body: body} = response, reference, subject)
+       when is_binary(body) do
+    result =
+      case JSON.decode(body) do
+        {:ok, document} when is_map(document) ->
+          decode_token_document(document, reference, subject)
+
+        {:ok, _document} ->
+          authentication_error(reference, subject, "registry returned an invalid token")
+
+        {:error, cause} ->
+          authentication_error(
+            reference,
+            subject,
+            "registry returned an invalid token response",
+            cause: cause
           )
+      end
 
-        if is_binary(token),
-          do: {:ok, token},
-          else: authentication_error(reference, subject, "registry returned an invalid token")
-
-      {:ok, _document} ->
-        authentication_error(reference, subject, "registry returned an invalid token")
-
-      {:error, cause} ->
-        authentication_error(
-          reference,
-          subject,
-          "registry returned an invalid token response",
-          cause: cause
-        )
-    end
+    close_response(response)
+    result
   end
 
-  defp decode_token(%Response{status: status}, reference, subject)
+  defp decode_token(%Response{status: status} = response, reference, subject)
        when is_integer(status) and status in 100..599 do
+    close_response(response)
     authentication_error(reference, subject, "registry authentication failed", status: status)
   end
 
-  defp decode_token(_response, reference, subject) do
+  defp decode_token(response, reference, subject) do
+    close_response(response)
     authentication_error(reference, subject, "registry returned an invalid token response")
   end
 
-  defp authorize(request, token) do
-    %{request | headers: [{"authorization", "Bearer #{token}"} | request.headers]}
+  defp decode_token_document(document, reference, subject) do
+    token = Enum.find([document["access_token"], document["token"]], &valid_token?/1)
+
+    if is_binary(token) do
+      expires_in =
+        case document["expires_in"] do
+          seconds when is_integer(seconds) and seconds >= 0 ->
+            max(seconds, @min_token_life_seconds)
+
+          _missing_or_invalid ->
+            @min_token_life_seconds
+        end
+
+      refresh_token =
+        case document["refresh_token"] do
+          value when is_binary(value) ->
+            if valid_token?(value), do: value
+
+          _missing ->
+            nil
+        end
+
+      {:ok,
+       %{
+         token: token,
+         refresh_token: refresh_token,
+         scope: document["scope"],
+         expires_at:
+           System.monotonic_time(:millisecond) + expires_in * 1_000 -
+             @token_expiry_buffer_ms
+       }}
+    else
+      authentication_error(reference, subject, "registry returned an invalid token")
+    end
   end
 
   defp valid_token?(token) when is_binary(token) do
@@ -161,6 +389,10 @@ defmodule Regc.Oci.Registry.BearerAuth do
   end
 
   defp valid_token?(_token), do: false
+
+  defp append_query(nil, query), do: query
+  defp append_query("", query), do: query
+  defp append_query(existing, query), do: "#{existing}&#{query}"
 
   defp token_too_large(reference, subject, details) do
     authentication_error(
@@ -174,4 +406,11 @@ defmodule Regc.Oci.Registry.BearerAuth do
   defp authentication_error(reference, subject, message, opts \\ []) do
     Subject.fetch_error(subject, :unauthorized, message, reference, opts)
   end
+
+  defp close_response(%Response{close: close}) when is_function(close, 0) do
+    _ = close.()
+    :ok
+  end
+
+  defp close_response(_response), do: :ok
 end

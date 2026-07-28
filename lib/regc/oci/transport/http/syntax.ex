@@ -5,15 +5,25 @@ defmodule Regc.Oci.Transport.Http.Syntax do
 
   @spec parse_status(binary()) :: {:ok, 100..599} | {:error, :invalid_status_line}
   def parse_status(line) do
+    case parse_status_line(line) do
+      {:ok, _version, status} -> {:ok, status}
+      {:error, :invalid_status_line} = error -> error
+    end
+  end
+
+  @spec parse_status_line(binary()) ::
+          {:ok, :http_1_0 | :http_1_1, 100..599}
+          | {:error, :invalid_status_line}
+  def parse_status_line(line) do
     line = trim_line(line)
 
-    case Regex.run(~r/\AHTTP\/1\.[01] ([0-9]{3})(?:[ \t](.*))?\z/, line) do
-      [_, status] ->
-        parse_status_code(status)
+    case Regex.run(~r/\AHTTP\/(1\.[01]) ([0-9]{3})(?:[ \t](.*))?\z/, line) do
+      [_, version, status] ->
+        parse_status_code(version, status)
 
-      [_, status, reason] ->
+      [_, version, status, reason] ->
         if valid_header_value?(reason),
-          do: parse_status_code(status),
+          do: parse_status_code(version, status),
           else: {:error, :invalid_status_line}
 
       nil ->
@@ -81,12 +91,18 @@ defmodule Regc.Oci.Transport.Http.Syntax do
     end
   end
 
-  defp parse_status_code(status) do
+  defp parse_status_code(version, status) do
     case Integer.parse(status) do
-      {number, ""} when number in 100..599 -> {:ok, number}
-      _other -> {:error, :invalid_status_line}
+      {number, ""} when number in 100..599 ->
+        {:ok, normalize_version(version), number}
+
+      _other ->
+        {:error, :invalid_status_line}
     end
   end
+
+  defp normalize_version("1.0"), do: :http_1_0
+  defp normalize_version("1.1"), do: :http_1_1
 
   defp valid_header_name?(name),
     do: Regex.match?(~r/\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/, name)

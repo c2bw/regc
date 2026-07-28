@@ -92,6 +92,36 @@ defmodule Regc.Oci.Options do
       rule: :keyword,
       context: :fetch,
       message: "transport_options must be a keyword list"
+    },
+    credentials: %{
+      default: nil,
+      rule: :credentials,
+      context: :fetch,
+      message: "credentials provider is invalid"
+    },
+    client_state: %{
+      default: nil,
+      rule: :client_state,
+      context: :fetch,
+      message: "client state is invalid"
+    },
+    hosts: %{
+      default: %{},
+      rule: :map,
+      context: :fetch,
+      message: "hosts must be a map"
+    },
+    host_configs: %{
+      default: %{},
+      rule: :map,
+      context: :fetch,
+      message: "host_configs must be a map"
+    },
+    auth_actions: %{
+      default: [:pull],
+      rule: :auth_actions,
+      context: :fetch,
+      message: "auth_actions must contain pull, push, or delete"
     }
   ]
   @option_metadata Map.new(@option_schema)
@@ -105,7 +135,12 @@ defmodule Regc.Oci.Options do
 
   @type t :: %__MODULE__{
           allow_insecure: boolean(),
+          auth_actions: [:pull | :push | :delete],
+          client_state: pid() | nil,
           connect_timeout: option_timeout(),
+          credentials: Regc.Credential.provider(),
+          host_configs: %{optional(String.t()) => Regc.Host.t()},
+          hosts: map(),
           max_config_bytes: non_neg_integer(),
           max_index_depth: non_neg_integer(),
           max_index_manifests: non_neg_integer(),
@@ -235,6 +270,22 @@ defmodule Regc.Oci.Options do
 
   defp validate_value(value, :keyword, name, _source) when is_list(value) do
     if Keyword.keyword?(value), do: :ok, else: {:error, {:invalid_option, name}}
+  end
+
+  defp validate_value(value, :credentials, _name, _source) do
+    if Regc.Credential.provider_valid?(value),
+      do: :ok,
+      else: {:error, {:invalid_option, :credentials}}
+  end
+
+  defp validate_value(nil, :client_state, _name, _source), do: :ok
+  defp validate_value(value, :client_state, _name, _source) when is_pid(value), do: :ok
+  defp validate_value(value, :map, _name, _source) when is_map(value), do: :ok
+
+  defp validate_value(value, :auth_actions, _name, _source) when is_list(value) do
+    if value != [] and Enum.all?(value, &(&1 in [:pull, :push, :delete])),
+      do: :ok,
+      else: {:error, {:invalid_option, :auth_actions}}
   end
 
   defp validate_value(_value, _rule, name, _source), do: {:error, {:invalid_option, name}}

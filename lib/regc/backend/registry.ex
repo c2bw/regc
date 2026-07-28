@@ -3,7 +3,7 @@ defmodule Regc.Backend.Registry do
 
   @behaviour Regc.Backend
 
-  alias Regc.{Client, Error, Page}
+  alias Regc.{Client, Error, Host, Page}
   alias Regc.Blob.Metadata, as: BlobMetadata
   alias Regc.Blob.Reader, as: BlobReader
   alias Regc.Manifest.Metadata, as: ManifestMetadata
@@ -24,8 +24,8 @@ defmodule Regc.Backend.Registry do
   @impl Regc.Backend
   def ping(%Client{} = client, host, opts) when is_binary(host) and is_list(opts) do
     with {:ok, options} <- client_options(client, opts),
-         {:ok, url, normalized_host} <- ping_url(host, options),
-         request = ping_request(url),
+         {:ok, url, normalized_host, host_config} <- ping_url(host, options),
+         request = ping_request(url, host_config),
          {:ok, response} <- retry_request(request, options, :ping),
          :ok <- expect_ping_status(response, request) do
       {:ok,
@@ -268,7 +268,8 @@ defmodule Regc.Backend.Registry do
            RequestBuilder.page(
              next_url,
              Map.fetch!(context, :max_page_bytes),
-             Map.fetch!(context, :accept)
+             Map.fetch!(context, :accept),
+             Map.fetch!(context, :reference)
            ) do
       fetch_page(
         request,
@@ -717,13 +718,16 @@ defmodule Regc.Backend.Registry do
 
   defp catalog_reference(host, options) when is_binary(host) do
     case ping_url(host, options) do
-      {:ok, url, authority} ->
+      {:ok, url, authority, host_config} ->
         uri = URI.parse(url)
 
         {:ok,
          %Reference{
            scheme: uri.scheme,
            registry: authority,
+           api_registry: host_config.hostname,
+           path_prefix: host_config.path_prefix,
+           host: host_config,
            repository: "",
            original: host
          }}
@@ -796,7 +800,7 @@ defmodule Regc.Backend.Registry do
   end
 
   defp head_blob(client, repository, descriptor, options, fallback) do
-    if head_disabled?(client, repository.registry) do
+    if head_disabled?(client, repository) do
       if fallback,
         do: get_blob_metadata(repository, descriptor, options),
         else: blob_head_unsupported(repository, descriptor, nil)
@@ -1413,7 +1417,7 @@ defmodule Regc.Backend.Registry do
   end
 
   defp head_one(client, reference, options, require_digest, fallback, expected) do
-    if head_disabled?(client, reference.registry) do
+    if head_disabled?(client, reference) do
       if fallback,
         do: get_metadata(reference, options, expected),
         else: head_unsupported(reference, nil)
@@ -1592,16 +1596,27 @@ defmodule Regc.Backend.Registry do
              is_nil(uri.fragment) and is_nil(uri.userinfo),
          {:ok, parsed_authority} <- Authority.parse(raw_authority),
          authority <- normalized_authority(parsed_authority, uri.scheme),
-         :ok <- validate_plain_http(uri.scheme, authority, options, host) do
+         :ok <- validate_plain_http(uri.scheme, authority, options, host),
+         {:ok, resolved} <-
+           Host.resolve(
+             %Reference{
+               scheme: uri.scheme,
+               registry: authority,
+               repository: "_ping",
+               original: host
+             },
+             options.host_configs
+           ),
+         {:ok, endpoint} <-
+           URI.new("#{resolved.scheme}://#{resolved.api_registry}") do
       normalized = %{
-        uri
-        | host: String.downcase(uri.host),
-          path: "/v2/",
+        endpoint
+        | path: "/v2" <> (resolved.path_prefix || "") <> "/",
           query: nil,
           fragment: nil
       }
 
-      {:ok, URI.to_string(normalized), authority}
+      {:ok, URI.to_string(normalized), authority, resolved.host}
     else
       {:error, %Error{}} = error ->
         error
@@ -1637,7 +1652,8 @@ defmodule Regc.Backend.Registry do
   defp default_port_string("http"), do: "80"
 
   defp validate_plain_http("http", authority, options, host) do
-    if options.allow_insecure or Regc.Oci.Registry.Host.local?(authority) do
+    if options.allow_insecure or Regc.Oci.Registry.Host.local?(authority) or
+         Host.tls_disabled?(options.host_configs, authority) do
       :ok
     else
       Error.result(
@@ -1651,12 +1667,13 @@ defmodule Regc.Backend.Registry do
 
   defp validate_plain_http("https", _authority, _options, _host), do: :ok
 
-  defp ping_request(url) do
+  defp ping_request(url, host_config) do
     %Request{
       method: :get,
       url: url,
       response_mode: {:buffer, @ping_max_bytes},
       max_body_bytes: @ping_max_bytes,
+      metadata: %{regc_host: host_config, logical_registry: host_config.name},
       headers: [
         {"accept", "application/json"},
         {"accept-encoding", "identity"},
@@ -1721,13 +1738,13 @@ defmodule Regc.Backend.Registry do
     end
   end
 
-  defp head_disabled?(client, registry) do
-    case Map.get(client.hosts, registry) do
-      config when is_map(config) ->
-        Map.get(config, :disable_head, Map.get(config, "disable_head", false))
+  defp head_disabled?(_client, %Reference{host: %Host{disable_head: disabled}}),
+    do: disabled
 
-      _other ->
-        false
+  defp head_disabled?(client, %Reference{registry: registry}) do
+    case Map.get(client.host_configs, String.downcase(registry)) do
+      %Host{disable_head: disabled} -> disabled
+      _other -> false
     end
   end
 

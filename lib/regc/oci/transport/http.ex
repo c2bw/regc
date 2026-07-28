@@ -7,6 +7,7 @@ defmodule Regc.Oci.Transport.Http do
   alias Regc.Oci.Transport.{Request, Response}
 
   alias Regc.Oci.Transport.Http.{
+    ConnectionPool,
     Connector,
     Deadline,
     Redirect,
@@ -118,7 +119,18 @@ defmodule Regc.Oci.Transport.Http do
          deadline,
          response_mode
        ) do
-    case Connector.open(uri, addresses, options, deadline) do
+    pool_key = ConnectionPool.key(uri, request)
+
+    result =
+      case ConnectionPool.checkout(options, pool_key, addresses) do
+        {:ok, socket, address} ->
+          {:ok, socket, address}
+
+        :miss ->
+          Connector.open(uri, addresses, options, deadline, request)
+      end
+
+    case result do
       {:ok, socket, address} ->
         perform_on_socket(
           socket,
@@ -126,6 +138,8 @@ defmodule Regc.Oci.Transport.Http do
           request,
           prepared_body,
           uri,
+          options,
+          pool_key,
           deadline,
           response_mode
         )
@@ -141,15 +155,35 @@ defmodule Regc.Oci.Transport.Http do
          request,
          prepared_body,
          uri,
+         options,
+         pool_key,
          deadline,
          response_mode
        ) do
+    release =
+      if ConnectionPool.enabled?(options) do
+        fn reusable_socket ->
+          ConnectionPool.checkin(
+            options,
+            pool_key,
+            reusable_socket,
+            address,
+            request
+          )
+        end
+      end
+
     result =
       try do
         with :ok <-
                Connector.send(
                  socket,
-                 RequestEncoder.encode(request, uri, prepared_body.headers),
+                 RequestEncoder.encode(
+                   request,
+                   uri,
+                   prepared_body.headers,
+                   connection_mode(options)
+                 ),
                  deadline
                ),
              :ok <- RequestBody.send(socket, prepared_body, deadline) do
@@ -157,7 +191,8 @@ defmodule Regc.Oci.Transport.Http do
             socket,
             request.method,
             response_mode,
-            deadline
+            deadline,
+            release
           )
         end
       rescue
@@ -172,6 +207,10 @@ defmodule Regc.Oci.Transport.Http do
 
     case result do
       {:ok, response, :transferred} ->
+        {:ok, response, address}
+
+      {:ok, response, :reusable} ->
+        release.(socket)
         {:ok, response, address}
 
       {:ok, response, :close} ->
@@ -204,4 +243,8 @@ defmodule Regc.Oci.Transport.Http do
     do: :ok
 
   defp validate_max_body_bytes(_value), do: {:error, {:invalid_option, :max_body_bytes}}
+
+  defp connection_mode(options) do
+    if ConnectionPool.enabled?(options), do: :keep_alive, else: :close
+  end
 end

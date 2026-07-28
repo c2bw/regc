@@ -6,10 +6,19 @@ defmodule Regc.Oci.Transport.Http.HeadReader do
   @spec read(Socket.t(), Deadline.t()) ::
           {:ok, non_neg_integer(), map()} | {:error, term()}
   def read(socket, deadline) do
-    with {:ok, status, header_size} <- read_status(socket, deadline),
+    with {:ok, _version, status, headers} <- read_with_version(socket, deadline) do
+      {:ok, status, headers}
+    end
+  end
+
+  @spec read_with_version(Socket.t(), Deadline.t()) ::
+          {:ok, :http_1_0 | :http_1_1, non_neg_integer(), map()}
+          | {:error, term()}
+  def read_with_version(socket, deadline) do
+    with {:ok, version, status, header_size} <- read_status(socket, deadline),
          {:ok, headers, _header_size} <-
            read_headers(socket, %{}, header_size, deadline) do
-      {:ok, status, headers}
+      {:ok, version, status, headers}
     end
   end
 
@@ -35,8 +44,8 @@ defmodule Regc.Oci.Transport.Http.HeadReader do
   defp read_status(socket, deadline) do
     with {:ok, line} <- Stream.recv(socket, 0, deadline),
          :ok <- check_header_size(byte_size(line)),
-         {:ok, status} <- Syntax.parse_status(line) do
-      {:ok, status, byte_size(line)}
+         {:ok, version, status} <- Syntax.parse_status_line(line) do
+      {:ok, version, status, byte_size(line)}
     end
   end
 

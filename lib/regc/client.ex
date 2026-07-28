@@ -7,6 +7,7 @@ defmodule Regc.Client do
   single client process.
   """
 
+  alias Regc.Client.State
   alias Regc.Oci.Options
 
   @client_options [:hosts, :credentials, :backends]
@@ -18,6 +19,7 @@ defmodule Regc.Client do
   @enforce_keys [:options, :backends]
   defstruct options: nil,
             hosts: %{},
+            host_configs: %{},
             credentials: nil,
             backends: @default_backends,
             state: nil
@@ -25,6 +27,7 @@ defmodule Regc.Client do
   @type t :: %__MODULE__{
           options: Options.t(),
           hosts: map(),
+          host_configs: %{optional(String.t()) => Regc.Host.t()},
           credentials: term(),
           backends: %{required(String.t()) => module()},
           state: term()
@@ -50,15 +53,21 @@ defmodule Regc.Client do
     with true <- Keyword.keyword?(opts),
          {client_options, transport_options} = Keyword.split(opts, @client_options),
          {:ok, options} <- parse_options(transport_options),
-         {:ok, hosts} <- normalize_hosts(Keyword.get(client_options, :hosts, %{})),
+         {:ok, hosts, host_configs} <-
+           normalize_hosts(Keyword.get(client_options, :hosts, %{})),
+         credentials = Keyword.get(client_options, :credentials),
+         :ok <- validate_credentials(credentials),
          {:ok, backends} <-
-           normalize_backends(Keyword.get(client_options, :backends, %{})) do
+           normalize_backends(Keyword.get(client_options, :backends, %{})),
+         {:ok, state} <- State.start() do
       {:ok,
        %__MODULE__{
          options: options,
          hosts: hosts,
-         credentials: Keyword.get(client_options, :credentials),
-         backends: Map.merge(@default_backends, backends)
+         host_configs: host_configs,
+         credentials: credentials,
+         backends: Map.merge(@default_backends, backends),
+         state: state
        }}
     else
       false -> configuration_error("client options must be a keyword list")
@@ -76,6 +85,7 @@ defmodule Regc.Client do
       |> Map.from_struct()
       |> Enum.to_list()
       |> Keyword.merge(overrides)
+      |> put_client_context(client)
 
     parse_options(merged)
   end
@@ -87,6 +97,7 @@ defmodule Regc.Client do
     |> Map.from_struct()
     |> Enum.to_list()
     |> Keyword.merge(overrides)
+    |> put_client_context(client)
   end
 
   @doc false
@@ -100,9 +111,10 @@ defmodule Regc.Client do
   end
 
   @doc """
-  Releases client-managed state. It is currently safe to call more than once.
+  Releases client-managed state. It is safe to call more than once.
   """
   @spec close(t()) :: :ok
+  def close(%__MODULE__{state: state}) when is_pid(state), do: State.close(state)
   def close(%__MODULE__{}), do: :ok
 
   defp parse_options(options) do
@@ -120,15 +132,29 @@ defmodule Regc.Client do
     end
   end
 
-  defp normalize_hosts(hosts) when is_map(hosts), do: {:ok, hosts}
+  defp normalize_hosts(hosts) when is_map(hosts) do
+    case Regc.Host.normalize_all(hosts) do
+      {:ok, configs} ->
+        {:ok, hosts, configs}
+
+      {:error, reason} ->
+        configuration_error("hosts contain an invalid entry: #{inspect(reason)}")
+    end
+  end
 
   defp normalize_hosts(hosts) when is_list(hosts) do
     if Keyword.keyword?(hosts),
-      do: {:ok, Map.new(hosts)},
+      do: normalize_hosts(Map.new(hosts)),
       else: configuration_error("hosts must be a map or keyword list")
   end
 
   defp normalize_hosts(_hosts), do: configuration_error("hosts must be a map or keyword list")
+
+  defp validate_credentials(credentials) do
+    if Regc.Credential.provider_valid?(credentials),
+      do: :ok,
+      else: configuration_error("credentials provider is invalid")
+  end
 
   defp normalize_backends(backends) when is_map(backends) do
     if Enum.all?(backends, fn {scheme, backend} ->
@@ -170,5 +196,13 @@ defmodule Regc.Client do
 
   defp configuration_error(message) do
     Regc.Error.result(:client, :invalid_option, message)
+  end
+
+  defp put_client_context(options, client) do
+    options
+    |> Keyword.put(:credentials, client.credentials)
+    |> Keyword.put(:client_state, client.state)
+    |> Keyword.put(:hosts, client.hosts)
+    |> Keyword.put(:host_configs, client.host_configs)
   end
 end

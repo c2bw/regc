@@ -3,15 +3,29 @@ defmodule Regc.Oci.Reference do
   A validated image reference, separate from its registry HTTP endpoint.
   """
 
+  alias Regc.Host
   alias Regc.Oci.{Error, Options}
   alias Regc.Oci.Reference.Parser
 
   @enforce_keys [:registry, :repository]
-  defstruct [:scheme, :registry, :repository, :tag, :digest, :original]
+  defstruct [
+    :scheme,
+    :registry,
+    :api_registry,
+    :path_prefix,
+    :host,
+    :repository,
+    :tag,
+    :digest,
+    :original
+  ]
 
   @type t :: %__MODULE__{
           scheme: String.t(),
           registry: String.t(),
+          api_registry: String.t() | nil,
+          path_prefix: String.t() | nil,
+          host: Host.t() | nil,
           repository: String.t(),
           tag: String.t() | nil,
           digest: String.t() | nil,
@@ -52,7 +66,15 @@ defmodule Regc.Oci.Reference do
   defp parse_reference(input, options) do
     case Parser.parse(input, options) do
       {:ok, fields} ->
-        {:ok, struct!(__MODULE__, Map.put(fields, :original, input))}
+        reference = struct!(__MODULE__, Map.put(fields, :original, input))
+
+        case Host.resolve(reference, options.host_configs) do
+          {:ok, reference} ->
+            {:ok, reference}
+
+          {:error, _reason} ->
+            error(:invalid_reference, "registry host configuration is invalid", input)
+        end
 
       {:error, code, message} ->
         error(code, message, input)

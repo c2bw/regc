@@ -32,8 +32,18 @@ defmodule Regc.Oci.Transport.Http.RequestEncoder do
       is_nil(uri.userinfo) and valid_port?(uri.port) and safe_request_target?(uri)
   end
 
-  @spec encode(Request.t(), URI.t(), [{String.t(), String.t()}]) :: iodata()
-  def encode(%Request{} = request, %URI{} = uri, body_headers \\ []) do
+  @spec encode(
+          Request.t(),
+          URI.t(),
+          [{String.t(), String.t()}],
+          :close | :keep_alive
+        ) :: iodata()
+  def encode(
+        %Request{} = request,
+        %URI{} = uri,
+        body_headers \\ [],
+        connection \\ :close
+      ) do
     headers =
       request.headers
       |> Enum.reject(fn {name, _value} ->
@@ -45,7 +55,10 @@ defmodule Regc.Oci.Transport.Http.RequestEncoder do
         ]
       end)
       |> Enum.concat(body_headers)
-      |> Enum.concat([{"host", host_header(uri)}, {"connection", "close"}])
+      |> Enum.concat([
+        {"host", host_header(uri)},
+        {"connection", connection_header(connection)}
+      ])
 
     [
       method(request.method),
@@ -116,4 +129,7 @@ defmodule Regc.Oci.Transport.Http.RequestEncoder do
 
   defp default_port("https"), do: 443
   defp default_port("http"), do: 80
+
+  defp connection_header(:keep_alive), do: "keep-alive"
+  defp connection_header(:close), do: "close"
 end

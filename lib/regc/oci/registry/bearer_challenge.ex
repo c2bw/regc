@@ -7,7 +7,8 @@ defmodule Regc.Oci.Registry.BearerChallenge do
 
   @type t :: %{
           required(:realm) => String.t(),
-          required(:service) => String.t() | nil
+          required(:service) => String.t() | nil,
+          required(:scope) => String.t() | nil
         }
 
   @spec parse(term()) :: {:ok, t()} | :error
@@ -31,7 +32,8 @@ defmodule Regc.Oci.Registry.BearerChallenge do
                {:ok,
                 %{
                   realm: realm,
-                  service: Map.get(parameters, "service")
+                  service: Map.get(parameters, "service"),
+                  scope: Map.get(parameters, "scope")
                 }}}
 
             _other ->

@@ -1,6 +1,7 @@
 defmodule Regc.Oci.Reference.Parser do
   @moduledoc false
 
+  alias Regc.Host, as: HostConfig
   alias Regc.Oci.{Digest, Options}
   alias Regc.Oci.Registry.{Authority, Host}
 
@@ -161,8 +162,9 @@ defmodule Regc.Oci.Reference.Parser do
   defp validate_scheme("https", _registry, _options), do: :ok
 
   defp validate_scheme("http", registry, %Options{} = options) do
-    if options.allow_insecure or Host.local?(registry),
-      do: :ok,
-      else: {:error, :invalid_reference, "plain HTTP requires allow_insecure: true"}
+    if options.allow_insecure or Host.local?(registry) or
+         HostConfig.tls_disabled?(options.host_configs, registry),
+       do: :ok,
+       else: {:error, :invalid_reference, "plain HTTP requires allow_insecure: true"}
   end
 end

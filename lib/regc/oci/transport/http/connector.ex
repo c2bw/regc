@@ -26,16 +26,30 @@ defmodule Regc.Oci.Transport.Http.Connector do
     )
   end
 
-  @spec open(URI.t(), [Address.address()], Options.t(), integer() | :infinity) ::
+  @spec open(
+          URI.t(),
+          [Address.address()],
+          Options.t(),
+          integer() | :infinity,
+          Regc.Oci.Transport.Request.t()
+        ) ::
           {:ok, socket(), Address.address()} | {:error, term()}
-  def open(uri, addresses, %Options{connect_timeout: connect_timeout}, deadline) do
+  def open(
+        uri,
+        addresses,
+        %Options{connect_timeout: connect_timeout},
+        deadline,
+        request
+      ) do
+    host_config = Map.get(request.metadata, :regc_host)
+
     Enum.reduce_while(addresses, {:error, :econnrefused}, fn address, _last_error ->
       remaining = Deadline.remaining(deadline)
 
       if deadline != :infinity and remaining == 0 do
         {:halt, {:error, :timeout}}
       else
-        case connect(uri, address, Deadline.cap(connect_timeout, remaining)) do
+        case connect(uri, address, Deadline.cap(connect_timeout, remaining), host_config) do
           {:ok, socket} -> {:halt, {:ok, socket, address}}
           {:error, reason} -> {:cont, {:error, reason}}
         end
@@ -84,7 +98,7 @@ defmodule Regc.Oci.Transport.Http.Connector do
     kind, cause -> {:error, {kind, cause}}
   end
 
-  defp connect(%URI{scheme: "http", port: port}, address, timeout) do
+  defp connect(%URI{scheme: "http", port: port}, address, timeout, _host_config) do
     options =
       [:binary, active: false, packet: :line, packet_size: Socket.max_header_bytes()] ++
         address_family_option(address)
@@ -95,24 +109,20 @@ defmodule Regc.Oci.Transport.Http.Connector do
     end
   end
 
-  defp connect(%URI{scheme: "https", host: host, port: port}, address, timeout) do
-    options =
-      [
-        :binary,
-        active: false,
-        packet: :line,
-        packet_size: Socket.max_header_bytes(),
-        verify: :verify_peer,
-        cacerts: :public_key.cacerts_get(),
-        server_name_indication: String.to_charlist(host),
-        customize_hostname_check: [
-          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
-        ]
-      ] ++ address_family_option(address)
+  defp connect(%URI{scheme: "https", host: host, port: port}, address, timeout, host_config) do
+    with {:ok, tls_options} <- Regc.Host.tls_options(host_config, host) do
+      options =
+        [
+          :binary,
+          active: false,
+          packet: :line,
+          packet_size: Socket.max_header_bytes()
+        ] ++ tls_options ++ address_family_option(address)
 
-    case :ssl.connect(address, port, options, timeout) do
-      {:ok, socket} -> {:ok, {:ssl, socket}}
-      {:error, reason} -> {:error, reason}
+      case :ssl.connect(address, port, options, timeout) do
+        {:ok, socket} -> {:ok, {:ssl, socket}}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 

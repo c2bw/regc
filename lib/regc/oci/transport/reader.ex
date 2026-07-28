@@ -37,16 +37,24 @@ defmodule Regc.Oci.Transport.Reader do
   end
 
   @doc false
-  @spec open(Socket.t(), map(), Deadline.t()) ::
+  @spec open(Socket.t(), map(), Deadline.t(), (Socket.t() -> :ok) | nil) ::
           {:ok, t(), :close | :transferred} | {:error, term()}
-  def open(socket, headers, deadline) do
+  def open(socket, headers, deadline, release \\ nil) do
     with {:ok, framing} <- framing(headers) do
       case framing do
         {:length, 0} ->
-          {:ok, %__MODULE__{pid: nil, deadline: deadline}, :close}
+          disposition =
+            if is_function(release, 1) do
+              release_socket(socket, release)
+              :transferred
+            else
+              :close
+            end
+
+          {:ok, %__MODULE__{pid: nil, deadline: deadline}, disposition}
 
         framing ->
-          start_reader(socket, framing, deadline)
+          start_reader(socket, framing, deadline, release)
       end
     end
   end
@@ -103,7 +111,7 @@ defmodule Regc.Oci.Transport.Reader do
   end
 
   @impl GenServer
-  def init({socket, framing, deadline}) do
+  def init({socket, framing, deadline, release}) do
     deadline_timer = deadline_timer(deadline)
 
     {:ok,
@@ -111,6 +119,7 @@ defmodule Regc.Oci.Transport.Reader do
        socket: socket,
        socket_open?: true,
        framing: framing,
+       release: release,
        deadline: deadline,
        deadline_timer: deadline_timer,
        consumer: nil,
@@ -146,7 +155,7 @@ defmodule Regc.Oci.Transport.Reader do
           {:reply, {:ok, chunk}, state}
 
         {:eof, state} ->
-          state = close_socket(%{state | status: :eof})
+          state = finish_socket(%{state | status: :eof})
           {:reply, :eof, state}
 
         {:error, reason, state} ->
@@ -180,8 +189,8 @@ defmodule Regc.Oci.Transport.Reader do
     :ok
   end
 
-  defp start_reader(socket, framing, deadline) do
-    case GenServer.start(__MODULE__, {socket, framing, deadline}) do
+  defp start_reader(socket, framing, deadline, release) do
+    case GenServer.start(__MODULE__, {socket, framing, deadline, release}) do
       {:ok, pid} ->
         case activate_reader(socket, pid) do
           :ok ->
@@ -256,7 +265,7 @@ defmodule Regc.Oci.Transport.Reader do
 
       state =
         if remaining == 0,
-          do: close_socket(%{state | status: :eof}),
+          do: finish_socket(%{state | status: :eof}),
           else: state
 
       {:ok, chunk, state}
@@ -350,6 +359,26 @@ defmodule Regc.Oci.Transport.Reader do
   defp close_socket(state) do
     _ = Socket.close(state.socket)
     %{state | socket_open?: false}
+  end
+
+  defp finish_socket(%{socket_open?: false} = state), do: state
+
+  defp finish_socket(%{release: release} = state) when is_function(release, 1) do
+    release_socket(state.socket, release)
+    %{state | socket_open?: false}
+  end
+
+  defp finish_socket(state), do: close_socket(state)
+
+  defp release_socket(socket, release) do
+    case release.(socket) do
+      :ok -> :ok
+      _other -> Socket.close(socket)
+    end
+  rescue
+    _cause -> Socket.close(socket)
+  catch
+    _kind, _cause -> Socket.close(socket)
   end
 
   defp deadline_timer(:infinity), do: nil

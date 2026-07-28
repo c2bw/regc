@@ -37,7 +37,76 @@ client =
     "registry.example.com/team/app:1.2.3",
     require_digest: true
   )
+
+# Release cached tokens and idle connections when the client is no longer used.
+Regc.Client.close(client)
 ```
+
+The built-in transport pools persistent HTTP/1.1 connections per client and
+host. Fully consumed blob streams return their connection to the pool; closing
+or abandoning a partial stream discards it safely.
+
+### Credentials and Docker configuration
+
+Provide host-keyed Basic, refresh-token, or direct registry-token credentials:
+
+```elixir
+client =
+  Regc.Client.new(
+    credentials: %{
+      "registry.example.com" =>
+        Regc.Credential.new(username: "user", password: "secret"),
+      "another-registry.example.com" => {:refresh_token, refresh_token}
+    }
+  )
+```
+
+A credential provider can also be an arity-one function, a module implementing
+`fetch/1`, or `{module, state}` implementing `fetch/2`. Token responses are
+cached by realm, service, account, scope, and credential identity. Read
+operations request pull scope; write operations request pull and push scope.
+
+Inline credentials from Docker's `config.json` can be loaded explicitly:
+
+```elixir
+{:ok, credentials} = Regc.Credential.DockerConfig.load()
+client = Regc.Client.new(credentials: credentials)
+```
+
+External Docker credential helpers are not executed by this adapter.
+
+### Host routing and TLS
+
+Host configuration supports aliases, Distribution API path prefixes, mirrors,
+custom CAs, mutual TLS, and per-endpoint request limits:
+
+```elixir
+client =
+  Regc.Client.new(
+    hosts: %{
+      "registry.example.com" => %{
+        hostname: "registry.internal:5443",
+        path_prefix: "distribution",
+        ca_certfile: "/etc/ssl/private-registry-ca.pem",
+        client_certfile: "/etc/ssl/regc-client.pem",
+        client_keyfile: "/etc/ssl/regc-client-key.pem",
+        mirrors: ["mirror.example.com"],
+        request_concurrency: 4,
+        request_rate: 10
+      },
+      "mirror.example.com" => %{
+        hostname: "mirror.internal:5443",
+        priority: 10
+      }
+    }
+  )
+```
+
+Content mirrors are attempted by descending priority before the upstream.
+Authentication is resolved independently for every mirror, and sensitive
+headers are never copied between endpoints. Use `tls: :insecure` only for an
+explicit verification bypass, or `tls: :disabled` for a configured plaintext
+endpoint.
 
 When resolving an index with `Manifest.head/3`, strict exact matching remains
 the default. Set `platform_match: :compatible_best` to use regclient-compatible
@@ -240,8 +309,8 @@ redis:latest          -> docker.io/library/redis:latest
 bitnami/redis:7       -> docker.io/bitnami/redis:7
 ```
 
-References must include a tag or SHA-256 digest. Registry-qualified references
-remain supported:
+References must include a tag or a SHA-256, SHA-384, or SHA-512 digest.
+Registry-qualified references remain supported:
 
 ```text
 registry.example.com/team/app:1.2.3
@@ -256,7 +325,7 @@ Regc.check_image("http://localhost:5000/team/app:dev")
 ```
 
 For any other plaintext registry, both the `http://` scheme and
-`allow_insecure: true` are required.
+`allow_insecure: true` are required unless that host has `tls: :disabled`.
 
 Redirects are followed within a bounded request chain. HTTPS targets are
 accepted; plaintext targets still require `allow_insecure: true`, except when
@@ -308,7 +377,7 @@ defmodule MyTransport do
   def request(%Request{} = request, %Options{} = options) do
     client = Keyword.fetch!(options.transport_options, :client)
 
-    # Perform one GET request with client, respecting request.max_body_bytes.
+    # Perform the requested method and body exchange with client.
     {:ok, %Response{status: 200, headers: %{}, body: "..."}}
   end
 end
@@ -339,19 +408,23 @@ Regc verifies:
 
 Supported:
 
-- anonymous HTTPS registry access, including OCI bearer-token challenge flows
-  used by Docker Hub and GHCR;
+- anonymous, Basic, Bearer, refresh-token, and direct-token registry access;
+- reusable clients with token caching, connection pooling, host aliases,
+  mirrors, custom TLS, retries, and per-host request limits;
+- manifest and blob `GET`/`HEAD`, including streamed verified blobs;
+- paginated tags, repository catalog, and OCI referrers with fallback;
 - OCI image indexes and image manifests;
 - Docker manifest lists and schema-2 image manifests;
 - nested image indexes;
-- SHA-256 content verification; and
+- SHA-256, SHA-384, and SHA-512 content verification; and
 - verified image-config retrieval, including inline config data.
 
 Not currently supported:
 
-- registry pulls requiring user-supplied credentials;
-- image-layer downloads; or
-- digest algorithms other than SHA-256.
+- manifest and blob writes or deletion;
+- image graph copying and retagging;
+- local OCI image-layout storage; or
+- artifact copy and mutation APIs.
 
 ## Development
 

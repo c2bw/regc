@@ -128,6 +128,28 @@ defmodule Regc.Oci.Transport.StreamTest do
     Task.await(server)
   end
 
+  test "raises a structured stream error during enumeration" do
+    {port, server} =
+      start_server([
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Length: 10\r\n",
+        "Connection: close\r\n\r\n",
+        "short"
+      ])
+
+    assert {:ok, %Response{body: %Reader{} = reader}} =
+             Transport.Http.request(streaming_request(port),
+               timeout: 2_000,
+               connect_timeout: 2_000
+             )
+
+    assert_raise Reader.Error, ~r/transport stream failed: :closed/, fn ->
+      Enum.to_list(reader)
+    end
+
+    Task.await(server)
+  end
+
   test "streams a close-delimited response" do
     {port, server} =
       start_server([

@@ -164,6 +164,29 @@ defmodule Regc.BlobReadTest do
     assert Reader.close(reader) == :ok
   end
 
+  test "raises a structured verification error during blob enumeration" do
+    body = "same-size"
+
+    descriptor = %Descriptor{
+      media_type: @media_type,
+      digest: Digest.compute("different"),
+      size: byte_size(body)
+    }
+
+    transport = fn _request ->
+      {:ok, %Response{status: 200, body: body, headers: %{}}}
+    end
+
+    assert {:ok, reader} = Blob.get(client(transport), @repository, descriptor)
+
+    error =
+      assert_raise Reader.Error, "blob digest does not match descriptor", fn ->
+        Enum.to_list(reader)
+      end
+
+    assert error.error.code == :digest_mismatch
+  end
+
   test "detects long and short blob sizes incrementally" do
     long_descriptor = %Descriptor{
       media_type: @media_type,

@@ -2,7 +2,7 @@ defmodule Regc.Oci.Transport.Http.ResponseParser do
   @moduledoc false
 
   alias Regc.Oci.Transport.{Reader, Request, Response}
-  alias Regc.Oci.Transport.Http.{BodyReader, Deadline, HeadReader, Socket}
+  alias Regc.Oci.Transport.Http.{BodyReader, Deadline, HeadReader, Socket, Syntax}
 
   @max_informational_responses 16
 
@@ -28,20 +28,32 @@ defmodule Regc.Oci.Transport.Http.ResponseParser do
           socket(),
           Request.method(),
           Request.response_mode(),
-          deadline()
-        ) :: {:ok, Response.t(), :close | :transferred} | {:error, term()}
-  def read_response(socket, method, response_mode, deadline) do
-    read_response(
+          deadline(),
+          (socket() -> :ok) | nil
+        ) ::
+          {:ok, Response.t(), :close | :transferred | :reusable}
+          | {:error, term()}
+  def read_response(socket, method, response_mode, deadline, release \\ nil) do
+    do_read_response(
       socket,
       method,
       response_mode,
       deadline,
+      release,
       @max_informational_responses
     )
   end
 
-  defp read_response(socket, method, response_mode, deadline, informational_left) do
-    with {:ok, status, headers} <- HeadReader.read(socket, deadline) do
+  defp do_read_response(
+         socket,
+         method,
+         response_mode,
+         deadline,
+         release,
+         informational_left
+       ) do
+    with {:ok, version, status, headers} <-
+           HeadReader.read_with_version(socket, deadline) do
       cond do
         status == 101 ->
           {:error, :unsupported_protocol_switch}
@@ -50,31 +62,55 @@ defmodule Regc.Oci.Transport.Http.ResponseParser do
           {:error, :too_many_informational_responses}
 
         status in 100..199 ->
-          read_response(
+          do_read_response(
             socket,
             method,
             response_mode,
             deadline,
+            release,
             informational_left - 1
           )
 
         response_body?(method, status) ->
-          read_body(socket, status, headers, response_mode, deadline)
+          read_body(
+            socket,
+            status,
+            headers,
+            response_mode,
+            deadline,
+            reusable_release(version, headers, release)
+          )
 
         true ->
-          {:ok, %Response{status: status, headers: headers, body: ""}, :close}
+          disposition =
+            if reusable_bodyless_response?(method, status, headers) and
+                 persistent_connection?(version, headers) and
+                 is_function(release, 1),
+               do: :reusable,
+               else: :close
+
+          {:ok, %Response{status: status, headers: headers, body: ""}, disposition}
       end
     end
   end
 
-  defp read_body(socket, status, headers, {:buffer, max_bytes}, deadline) do
+  defp read_body(
+         socket,
+         status,
+         headers,
+         {:buffer, max_bytes},
+         deadline,
+         release
+       ) do
     with {:ok, body} <- BodyReader.read(socket, headers, max_bytes, deadline) do
-      {:ok, %Response{status: status, headers: headers, body: body}, :close}
+      disposition = if is_function(release, 1), do: :reusable, else: :close
+      {:ok, %Response{status: status, headers: headers, body: body}, disposition}
     end
   end
 
-  defp read_body(socket, status, headers, :stream, deadline) do
-    with {:ok, reader, disposition} <- Reader.open(socket, headers, deadline) do
+  defp read_body(socket, status, headers, :stream, deadline, release) do
+    with {:ok, reader, disposition} <-
+           Reader.open(socket, headers, deadline, release) do
       {:ok,
        %Response{
          status: status,
@@ -87,4 +123,41 @@ defmodule Regc.Oci.Transport.Http.ResponseParser do
 
   defp response_body?(:head, _status), do: false
   defp response_body?(_method, status), do: status in 200..299 and status not in [204, 205]
+
+  defp reusable_bodyless_response?(:head, _status, _headers), do: true
+  defp reusable_bodyless_response?(_method, 304, _headers), do: true
+
+  defp reusable_bodyless_response?(_method, status, headers) when status in [204, 205] do
+    is_nil(Map.get(headers, "transfer-encoding")) and
+      Syntax.parse_content_length(headers) in [:none, {:ok, 0}]
+  end
+
+  defp reusable_bodyless_response?(_method, _status, _headers), do: false
+
+  defp reusable_release(version, headers, release) when is_function(release, 1) do
+    if persistent_connection?(version, headers) and self_delimited?(headers),
+      do: release,
+      else: nil
+  end
+
+  defp reusable_release(_version, _headers, _release), do: nil
+
+  defp self_delimited?(headers) do
+    Syntax.chunked?(Map.get(headers, "transfer-encoding")) or
+      match?({:ok, _size}, Syntax.parse_content_length(headers))
+  end
+
+  defp persistent_connection?(version, headers) do
+    tokens =
+      headers
+      |> Map.get("connection", "")
+      |> String.split(",")
+      |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+
+    cond do
+      "close" in tokens -> false
+      version == :http_1_1 -> true
+      version == :http_1_0 -> "keep-alive" in tokens
+    end
+  end
 end
