@@ -76,6 +76,55 @@ defmodule Regc.RegistryReadTest do
     assert_receive {:request, %Request{method: :get, response_mode: {:buffer, _limit}}}
   end
 
+  test "verifies manifest metadata across supported digest algorithms" do
+    body = TestFixtures.image_manifest()
+    requested_digest = Digest.compute(body, :sha512)
+    header_digest = Digest.compute(body, :sha384)
+
+    transport = fn _request ->
+      {:ok,
+       %Response{
+         status: 200,
+         body: body,
+         headers: %{
+           "content-type" => @oci_manifest,
+           "docker-content-digest" => header_digest
+         }
+       }}
+    end
+
+    assert {:ok, manifest} =
+             Manifest.get(
+               client(transport),
+               "registry.example/team/app@#{requested_digest}"
+             )
+
+    assert manifest.descriptor.digest == requested_digest
+  end
+
+  test "rejects malformed manifest digest metadata" do
+    body = TestFixtures.image_manifest()
+
+    transport = fn _request ->
+      {:ok,
+       %Response{
+         status: 200,
+         body: body,
+         headers: %{
+           "content-type" => @oci_manifest,
+           "docker-content-digest" => "sha512:invalid"
+         }
+       }}
+    end
+
+    assert {:error,
+            %Regc.Error{
+              stage: :manifest_verify,
+              code: :invalid_digest,
+              details: %{source: :header}
+            }} = Manifest.get(client(transport), @reference)
+  end
+
   test "uses one HEAD when digest metadata is complete" do
     body = TestFixtures.image_manifest()
     digest = Digest.compute(body)
@@ -237,6 +286,68 @@ defmodule Regc.RegistryReadTest do
     assert_receive {:wire, :head, child_url}
     assert child_url =~ URI.encode_www_form(child_digest)
     refute_receive {:wire, :get, ^child_url}
+  end
+
+  test "uses compatible_best ranking while keeping exact matching as the default" do
+    v1_body = TestFixtures.image_manifest(TestFixtures.sha256("d"), 123)
+    v2_body = TestFixtures.image_manifest(TestFixtures.sha256("e"), 123)
+    v1_digest = Digest.compute(v1_body)
+    v2_digest = Digest.compute(v2_body)
+
+    index =
+      TestFixtures.index_manifest([
+        TestFixtures.descriptor(v1_digest, byte_size(v1_body), @oci_manifest,
+          platform: %{
+            "os" => "linux",
+            "architecture" => "amd64",
+            "variant" => "v1"
+          }
+        ),
+        TestFixtures.descriptor(v2_digest, byte_size(v2_body), @oci_manifest,
+          platform: %{
+            "os" => "linux",
+            "architecture" => "amd64",
+            "variant" => "v2"
+          }
+        )
+      ])
+
+    root_digest = Digest.compute(index)
+
+    transport = fn request ->
+      cond do
+        request.method == :head and String.ends_with?(request.url, "/latest") ->
+          head_response(root_digest, byte_size(index), @oci_index)
+
+        request.method == :get and String.ends_with?(request.url, "/latest") ->
+          manifest_response(index, @oci_index)
+
+        request.method == :head and
+            String.ends_with?(request.url, URI.encode_www_form(v2_digest)) ->
+          head_response(v2_digest, byte_size(v2_body), @oci_manifest)
+
+        true ->
+          flunk("unexpected request: #{inspect(request)}")
+      end
+    end
+
+    assert {:ok, metadata} =
+             Manifest.head(client(transport), @reference,
+               platform: "linux/amd64/v3",
+               platform_match: :compatible_best
+             )
+
+    assert metadata.digest == v2_digest
+
+    exact_transport = fn request ->
+      cond do
+        request.method == :head -> head_response(root_digest, byte_size(index), @oci_index)
+        request.method == :get -> manifest_response(index, @oci_index)
+      end
+    end
+
+    assert {:error, %Regc.Error{code: :platform_not_found}} =
+             Manifest.head(client(exact_transport), @reference, platform: "linux/amd64/v3")
   end
 
   test "repeats GET index and HEAD child for a nested index" do
@@ -407,6 +518,24 @@ defmodule Regc.RegistryReadTest do
 
     assert sources.requested == requested_digest
     assert sources.header == header_digest
+  end
+
+  test "accepts independently valid HEAD digests using different algorithms" do
+    body = TestFixtures.image_manifest()
+    requested_digest = Digest.compute(body, :sha512)
+    header_digest = Digest.compute(body, :sha256)
+
+    transport = fn _request ->
+      head_response(header_digest, byte_size(body), @oci_manifest)
+    end
+
+    assert {:ok, metadata} =
+             Manifest.head(
+               client(transport),
+               "registry.example/team/app@#{requested_digest}"
+             )
+
+    assert metadata.digest == requested_digest
   end
 
   defp client(transport) do

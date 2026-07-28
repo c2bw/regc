@@ -69,6 +69,12 @@ defmodule Regc.Oci.Platform do
     Matcher.select(descriptors, requested, reference, &from_descriptor/1)
   end
 
+  def select(descriptors, %__MODULE__{} = requested, reference, policy)
+      when (is_nil(reference) or is_struct(reference, Reference)) and
+             policy in [:exact, :compatible_best] do
+    Matcher.select(descriptors, requested, reference, &from_descriptor/1, policy)
+  end
+
   @doc false
   defdelegate validate_config(config, expected, reference), to: Validation
 

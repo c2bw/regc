@@ -72,6 +72,69 @@ defmodule Regc.BlobReadTest do
     assert_receive {:request, %Request{method: :get, response_mode: :stream}}
   end
 
+  test "verifies descriptor and response digests with different algorithms" do
+    body = "multi-algorithm blob"
+
+    descriptor = %Descriptor{
+      media_type: @media_type,
+      digest: Digest.compute(body, :sha512),
+      size: byte_size(body)
+    }
+
+    response_digest = Digest.compute(body, :sha384)
+
+    transport = fn _request ->
+      {:ok,
+       %Response{
+         status: 200,
+         body: body,
+         headers: %{"docker-content-digest" => response_digest}
+       }}
+    end
+
+    assert {:ok, reader} = Blob.get(client(transport), @repository, descriptor)
+    assert reader.metadata.digest == response_digest
+    assert reader |> Enum.to_list() |> IO.iodata_to_binary() == body
+  end
+
+  test "reports a cross-algorithm response digest mismatch at EOF" do
+    body = "multi-algorithm blob"
+
+    descriptor = %Descriptor{
+      media_type: @media_type,
+      digest: Digest.compute(body, :sha256),
+      size: byte_size(body)
+    }
+
+    response_digest = Digest.compute("different body", :sha512)
+
+    transport = fn _request ->
+      {:ok,
+       %Response{
+         status: 200,
+         body: body,
+         headers: %{"docker-content-digest" => response_digest}
+       }}
+    end
+
+    assert {:ok, reader} = Blob.get(client(transport), @repository, descriptor)
+    assert Reader.read(reader) == {:ok, body}
+
+    assert {:error,
+            %Regc.Error{
+              code: :digest_mismatch,
+              digest: ^response_digest,
+              details: %{
+                source: :response,
+                actual: actual,
+                expected: ^response_digest
+              }
+            }} = Reader.read(reader)
+
+    assert actual == Digest.compute(body, :sha512)
+    assert Reader.close(reader) == :ok
+  end
+
   test "surfaces digest mismatch only after all bytes are consumed" do
     body = "same-size"
 

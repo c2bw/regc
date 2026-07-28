@@ -17,6 +17,25 @@ defmodule Regc.Oci.ContentTest do
     assert :ok = Content.verify(bytes, descriptor)
   end
 
+  test "verifies every supported digest algorithm" do
+    bytes = "algorithm-specific content"
+
+    for algorithm <- [:sha256, :sha384, :sha512] do
+      descriptor = %{descriptor(bytes) | digest: Digest.compute(bytes, algorithm)}
+
+      assert :ok = Content.verify(bytes, descriptor)
+
+      assert {:error, {:digest_mismatch, %{expected: expected, actual: actual}}} =
+               Content.verify("same-size but different!", %{
+                 descriptor
+                 | size: byte_size("same-size but different!")
+               })
+
+      assert expected == descriptor.digest
+      assert actual == Digest.compute("same-size but different!", algorithm)
+    end
+  end
+
   test "classifies inline encoding, limit, size, and digest failures" do
     bytes = "content"
     descriptor = descriptor(bytes)

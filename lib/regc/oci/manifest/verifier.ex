@@ -11,36 +11,51 @@ defmodule Regc.Oci.Manifest.Verifier do
         %Reference{} = reference,
         expected
       ) do
-    actual_digest = Digest.compute(body)
-
     checks = [
       {:requested, reference.digest},
       {:header, Map.get(headers, "docker-content-digest")},
       {:parent, expected && expected.digest}
     ]
 
-    with :ok <- verify_digests(checks, actual_digest, reference),
+    with :ok <- verify_digests(checks, body, reference),
          :ok <- verify_size(expected, byte_size(body), reference) do
       :ok
     end
   end
 
-  defp verify_digests(checks, actual, reference) do
-    case Enum.find(checks, fn {_source, expected} ->
-           is_binary(expected) and not Digest.equal?(expected, actual)
-         end) do
-      nil ->
-        :ok
+  defp verify_digests(checks, body, reference) do
+    Enum.reduce_while(checks, :ok, fn
+      {_source, nil}, :ok ->
+        {:cont, :ok}
 
-      {source, expected} ->
-        error(
-          :digest_mismatch,
-          "manifest digest does not match #{source}",
-          reference,
-          digest: expected,
-          details: %{actual: actual, source: source}
-        )
-    end
+      {source, expected}, :ok when is_binary(expected) ->
+        case Digest.compute_for(body, expected) do
+          {:ok, actual} ->
+            if Digest.equal?(expected, actual) do
+              {:cont, :ok}
+            else
+              {:halt,
+               error(
+                 :digest_mismatch,
+                 "manifest digest does not match #{source}",
+                 reference,
+                 digest: expected,
+                 details: %{actual: actual, source: source}
+               )}
+            end
+
+          {:error, reason} ->
+            {:halt,
+             error(
+               :invalid_digest,
+               "manifest #{source} digest is invalid",
+               reference,
+               digest: expected,
+               cause: reason,
+               details: %{source: source}
+             )}
+        end
+    end)
   end
 
   defp verify_size(nil, _actual, _reference), do: :ok

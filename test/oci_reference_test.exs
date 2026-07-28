@@ -63,7 +63,14 @@ defmodule Regc.Oci.ReferenceTest do
     end
   end
 
-  test "rejects uppercase repositories and malformed digests" do
+  test "accepts supported non-canonical digest algorithms" do
+    digest = "sha512:" <> String.duplicate("a", 128)
+
+    assert {:ok, %Reference{digest: ^digest}} =
+             Reference.parse("registry.example.com/team/app@#{digest}")
+  end
+
+  test "rejects uppercase repositories, malformed digests, and unsupported algorithms" do
     assert {:error, %Error{code: :invalid_reference}} =
              Reference.parse("registry.example.com/Team/app:v1")
 
@@ -71,9 +78,7 @@ defmodule Regc.Oci.ReferenceTest do
              Reference.parse("registry.example.com/team/app@sha256:abc")
 
     assert {:error, %Error{code: :unsupported_digest_algorithm}} =
-             Reference.parse(
-               "registry.example.com/team/app@sha512:" <> String.duplicate("a", 128)
-             )
+             Reference.parse("registry.example.com/team/app@md5:" <> String.duplicate("a", 32))
   end
 
   test "rejects malformed registry hostnames and out-of-range ports" do

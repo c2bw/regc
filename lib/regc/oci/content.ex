@@ -35,7 +35,7 @@ defmodule Regc.Oci.Content do
   @spec verify(binary(), map()) :: :ok | {:error, verification_error()}
   def verify(bytes, descriptor) when is_binary(bytes) and is_map(descriptor) do
     actual_size = byte_size(bytes)
-    actual_digest = Digest.compute(bytes)
+    actual_digest = compute_descriptor_digest(bytes, descriptor.digest)
 
     cond do
       actual_size != descriptor.size ->
@@ -46,6 +46,13 @@ defmodule Regc.Oci.Content do
 
       true ->
         :ok
+    end
+  end
+
+  defp compute_descriptor_digest(bytes, digest) do
+    case Digest.compute_for(bytes, digest) do
+      {:ok, actual} -> actual
+      {:error, _reason} -> Digest.compute(bytes)
     end
   end
 

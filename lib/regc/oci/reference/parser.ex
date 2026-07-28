@@ -142,7 +142,7 @@ defmodule Regc.Oci.Reference.Parser do
 
   defp validate_digest(digest) do
     case Digest.parse(digest) do
-      {:ok, :sha256, _encoded} ->
+      {:ok, _algorithm, _encoded} ->
         :ok
 
       {:error, :unsupported_digest_algorithm} ->

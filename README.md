@@ -2,8 +2,8 @@
 
 Regc validates OCI and Docker image metadata without pulling image layers.
 It can check whether a tag points to valid manifest content, list the platforms
-advertised by a multi-platform image, resolve one exact platform, and retrieve
-its verified image configuration.
+advertised by a multi-platform image, resolve an exact or best-compatible
+platform, and retrieve its verified image configuration.
 
 ## Installation
 
@@ -38,6 +38,20 @@ client =
     require_digest: true
   )
 ```
+
+When resolving an index with `Manifest.head/3`, strict exact matching remains
+the default. Set `platform_match: :compatible_best` to use regclient-compatible
+OS, architecture, CPU-variant, and Windows-version ranking:
+
+```elixir
+{:ok, metadata} =
+  Regc.Manifest.head(client, image,
+    platform: "linux/amd64/v3",
+    platform_match: :compatible_best
+  )
+```
+
+OCI references and descriptors support SHA-256, SHA-384, and SHA-512 digests.
 
 `Regc.Blob.get/4` returns a streaming, incrementally verified
 `Regc.Blob.Reader`. Always consume the reader to EOF or close it explicitly.

@@ -3,11 +3,24 @@ defmodule Regc.Oci.Platform.Matcher do
 
   alias Regc.Oci.{Error, Reference}
   alias Regc.Oci.Descriptor.Preference
+  alias Regc.Oci.Platform.Compatibility
 
   @spec select([map()], map(), Reference.t() | nil, (term() ->
                                                        {:ok, map() | nil} | {:error, term()})) ::
           {:ok, map()} | {:error, Error.t()}
   def select(descriptors, requested, reference, normalize_platform)
+      when is_list(descriptors) and is_function(normalize_platform, 1) do
+    select(descriptors, requested, reference, normalize_platform, :exact)
+  end
+
+  @spec select(
+          [map()],
+          map(),
+          Reference.t() | nil,
+          (term() -> {:ok, map() | nil} | {:error, term()}),
+          :exact | :compatible_best
+        ) :: {:ok, map()} | {:error, Error.t()}
+  def select(descriptors, requested, reference, normalize_platform, :exact)
       when is_list(descriptors) and is_function(normalize_platform, 1) do
     matches =
       Enum.filter(descriptors, &matches?(&1.platform, requested, normalize_platform))
@@ -32,6 +45,31 @@ defmodule Regc.Oci.Platform.Matcher do
     end
   end
 
+  def select(descriptors, requested, reference, normalize_platform, :compatible_best)
+      when is_list(descriptors) and is_function(normalize_platform, 1) do
+    descriptors
+    |> unique_valid_descriptors(normalize_platform)
+    |> Enum.reduce(nil, fn descriptor, best ->
+      {:ok, target} = normalize_platform.(descriptor.platform)
+      previous = if is_nil(best), do: nil, else: elem(best, 1)
+
+      if Compatibility.better?(requested, target, previous),
+        do: {descriptor, target},
+        else: best
+    end)
+    |> case do
+      nil ->
+        error(
+          :platform_not_found,
+          "no compatible manifest matches #{format(requested)}",
+          reference
+        )
+
+      {descriptor, _platform} ->
+        {:ok, descriptor}
+    end
+  end
+
   @spec config_matches?(map(), map()) :: boolean()
   def config_matches?(actual, requested) do
     actual.os == requested.os and actual.architecture == requested.architecture and
@@ -53,16 +91,28 @@ defmodule Regc.Oci.Platform.Matcher do
   end
 
   defp unique_descriptors(descriptors, normalize_platform) do
+    {order, unique} =
+      Enum.reduce(descriptors, {[], %{}}, fn descriptor, {order, unique} ->
+        identity = descriptor_identity(descriptor, normalize_platform)
+
+        if Map.has_key?(unique, identity) do
+          {order, Map.update!(unique, identity, &Preference.prefer_inline(&1, descriptor))}
+        else
+          {[identity | order], Map.put(unique, identity, descriptor)}
+        end
+      end)
+
+    order
+    |> Enum.reverse()
+    |> Enum.map(&Map.fetch!(unique, &1))
+  end
+
+  defp unique_valid_descriptors(descriptors, normalize_platform) do
     descriptors
-    |> Enum.reduce(%{}, fn descriptor, unique ->
-      Map.update(
-        unique,
-        descriptor_identity(descriptor, normalize_platform),
-        descriptor,
-        &Preference.prefer_inline(&1, descriptor)
-      )
+    |> Enum.filter(fn descriptor ->
+      match?({:ok, %Regc.Oci.Platform{}}, normalize_platform.(descriptor.platform))
     end)
-    |> Map.values()
+    |> unique_descriptors(normalize_platform)
   end
 
   defp descriptor_identity(descriptor, normalize_platform) when is_map(descriptor) do

@@ -4,7 +4,8 @@ defmodule Regc.Manifest do
 
   `get/3` retrieves and verifies manifest bytes. `head/3` retrieves metadata;
   set `require_digest: true` to permit a verified GET fallback when a registry
-  omits the digest header.
+  omits the digest header. Platform resolution uses exact matching by default;
+  pass `platform_match: :compatible_best` for regclient-compatible ranking.
   """
 
   alias Regc.Client

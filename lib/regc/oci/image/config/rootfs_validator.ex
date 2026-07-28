@@ -52,7 +52,7 @@ defmodule Regc.Oci.Image.Config.RootfsValidator do
         :ok
 
       _invalid ->
-        error("image config rootfs diff_ids must contain valid SHA-256 digests", reference)
+        error("image config rootfs diff_ids must contain valid supported digests", reference)
     end
   end
 
@@ -69,7 +69,7 @@ defmodule Regc.Oci.Image.Config.RootfsValidator do
   end
 
   defp valid_digest?(digest) when is_binary(digest) do
-    match?({:ok, :sha256, _encoded}, Digest.parse(digest))
+    match?({:ok, _algorithm, _encoded}, Digest.parse(digest))
   end
 
   defp valid_digest?(_digest), do: false

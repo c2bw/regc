@@ -35,11 +35,18 @@ defmodule Regc.Blob.Reader do
           {:ok, t()} | {:error, Regc.Error.t()}
   def open(source, %Descriptor{} = descriptor, %Regc.Blob.Metadata{} = metadata)
       when is_binary(source) or is_struct(source, TransportReader) do
-    with {:ok, algorithm, _encoded} <- parse_digest(descriptor.digest),
+    expected_digests =
+      [
+        {:descriptor, descriptor.digest},
+        {:response, metadata.digest}
+      ]
+      |> Enum.uniq_by(fn {_source, digest} -> digest end)
+
+    with {:ok, algorithms} <- parse_digests(expected_digests),
          {:ok, pid} <-
            GenServer.start(
              __MODULE__,
-             {normalize_source(source), descriptor, algorithm}
+             {normalize_source(source), descriptor, expected_digests, algorithms}
            ) do
       {:ok, %__MODULE__{pid: pid, metadata: metadata}}
     end
@@ -102,12 +109,13 @@ defmodule Regc.Blob.Reader do
   end
 
   @impl GenServer
-  def init({source, descriptor, algorithm}) do
+  def init({source, descriptor, expected_digests, algorithms}) do
     {:ok,
      %{
        source: source,
        descriptor: descriptor,
-       hash: :crypto.hash_init(algorithm),
+       expected_digests: expected_digests,
+       hashes: Map.new(algorithms, &{&1, :crypto.hash_init(&1)}),
        bytes: 0,
        status: :open,
        consumer: nil,
@@ -138,7 +146,10 @@ defmodule Regc.Blob.Reader do
                state
                | source: source,
                  bytes: bytes,
-                 hash: :crypto.hash_update(state.hash, chunk)
+                 hashes:
+                   Map.new(state.hashes, fn {algorithm, hash} ->
+                     {algorithm, :crypto.hash_update(hash, chunk)}
+                   end)
              }}
           end
 
@@ -201,23 +212,24 @@ defmodule Regc.Blob.Reader do
   end
 
   defp verify(state) do
-    actual_digest =
-      "sha256:" <>
-        (state.hash
-         |> :crypto.hash_final()
-         |> Base.encode16(case: :lower))
+    actual_digests =
+      Map.new(state.hashes, fn {algorithm, hash} ->
+        {algorithm, Digest.format(algorithm, :crypto.hash_final(hash))}
+      end)
 
     cond do
       state.bytes != state.descriptor.size ->
         {:error, size_error(state.descriptor, state.bytes)}
 
-      not Digest.equal?(state.descriptor.digest, actual_digest) ->
+      mismatch = digest_mismatch(state.expected_digests, actual_digests) ->
+        {source, expected, actual} = mismatch
+
         Regc.Error.result(
           :blob_verify,
           :digest_mismatch,
-          "blob digest does not match its descriptor",
-          digest: state.descriptor.digest,
-          details: %{actual: actual_digest, expected: state.descriptor.digest}
+          "blob digest does not match #{source}",
+          digest: expected,
+          details: %{actual: actual, expected: expected, source: source}
         )
 
       true ->
@@ -280,20 +292,35 @@ defmodule Regc.Blob.Reader do
   defp normalize_source(source) when is_binary(source), do: {:binary, source, 0}
   defp normalize_source(%TransportReader{} = reader), do: {:transport, reader}
 
-  defp parse_digest(digest) do
-    case Digest.parse(digest) do
-      {:ok, algorithm, encoded} ->
-        {:ok, algorithm, encoded}
+  defp digest_mismatch(expected_digests, actual_digests) do
+    Enum.find_value(expected_digests, fn {source, expected} ->
+      with {:ok, algorithm, _encoded} <- Digest.parse(expected),
+           actual when is_binary(actual) <- Map.get(actual_digests, algorithm),
+           false <- Digest.equal?(expected, actual) do
+        {source, expected, actual}
+      else
+        _match_or_invalid -> nil
+      end
+    end)
+  end
 
-      {:error, reason} ->
-        Regc.Error.result(
-          :blob_verify,
-          :invalid_digest,
-          "blob descriptor digest is invalid",
-          digest: digest,
-          cause: reason
-        )
-    end
+  defp parse_digests(expected_digests) do
+    Enum.reduce_while(expected_digests, {:ok, []}, fn {source, digest}, {:ok, algorithms} ->
+      case Digest.parse(digest) do
+        {:ok, algorithm, _encoded} ->
+          {:cont, {:ok, Enum.uniq([algorithm | algorithms])}}
+
+        {:error, reason} ->
+          {:halt,
+           Regc.Error.result(
+             :blob_verify,
+             :invalid_digest,
+             "blob #{source} digest is invalid",
+             digest: digest,
+             cause: reason
+           )}
+      end
+    end)
   end
 end
 

@@ -99,7 +99,7 @@ defmodule Regc.Oci.Descriptor.Decoder do
 
   defp validate_digest(digest) do
     case Digest.parse(digest) do
-      {:ok, :sha256, _encoded} -> :ok
+      {:ok, _algorithm, _encoded} -> :ok
       {:error, reason} -> {:error, reason}
     end
   end

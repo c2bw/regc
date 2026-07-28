@@ -76,6 +76,7 @@ defmodule Regc.Backend.Registry do
              reference,
              options,
              platform,
+             Keyword.get(head_opts, :platform_match, :exact),
              Keyword.get(head_opts, :require_digest, false),
              Keyword.get(head_opts, :fallback, true),
              nil,
@@ -997,7 +998,8 @@ defmodule Regc.Backend.Registry do
   defp validate_blob_header_digest(digest, descriptor, repository, request, operation) do
     case Digest.parse(digest) do
       {:ok, _algorithm, _encoded} ->
-        if Digest.equal?(digest, descriptor.digest) do
+        if not Digest.same_algorithm?(digest, descriptor.digest) or
+             Digest.equal?(digest, descriptor.digest) do
           :ok
         else
           Error.result(
@@ -1137,6 +1139,7 @@ defmodule Regc.Backend.Registry do
          reference,
          options,
          platform,
+         platform_match,
          require_digest,
          fallback,
          expected,
@@ -1157,6 +1160,7 @@ defmodule Regc.Backend.Registry do
             reference,
             options,
             platform,
+            platform_match,
             require_digest,
             fallback,
             depth,
@@ -1189,6 +1193,7 @@ defmodule Regc.Backend.Registry do
             reference,
             options,
             platform,
+            platform_match,
             require_digest,
             fallback,
             depth,
@@ -1204,6 +1209,7 @@ defmodule Regc.Backend.Registry do
          reference,
          options,
          platform,
+         platform_match,
          require_digest,
          fallback,
          depth,
@@ -1217,6 +1223,7 @@ defmodule Regc.Backend.Registry do
         index,
         options,
         platform,
+        platform_match,
         require_digest,
         fallback,
         depth,
@@ -1231,6 +1238,7 @@ defmodule Regc.Backend.Registry do
          reference,
          options,
          platform,
+         platform_match,
          require_digest,
          fallback,
          depth,
@@ -1245,6 +1253,7 @@ defmodule Regc.Backend.Registry do
           manifest,
           options,
           platform,
+          platform_match,
           require_digest,
           fallback,
           depth,
@@ -1263,6 +1272,7 @@ defmodule Regc.Backend.Registry do
          index,
          options,
          platform,
+         platform_match,
          require_digest,
          fallback,
          depth,
@@ -1271,7 +1281,7 @@ defmodule Regc.Backend.Registry do
        ) do
     descriptors = Enum.filter(index.manifests, &MediaType.supported_manifest?(&1.media_type))
 
-    case Platform.select(descriptors, platform, reference) do
+    case Platform.select(descriptors, platform, reference, platform_match) do
       {:ok, descriptor} ->
         resolve_descriptor(
           client,
@@ -1279,6 +1289,7 @@ defmodule Regc.Backend.Registry do
           descriptor,
           options,
           platform,
+          platform_match,
           require_digest,
           fallback,
           depth,
@@ -1293,6 +1304,7 @@ defmodule Regc.Backend.Registry do
           descriptors,
           options,
           platform,
+          platform_match,
           require_digest,
           fallback,
           depth,
@@ -1312,6 +1324,7 @@ defmodule Regc.Backend.Registry do
          %Descriptor{} = descriptor,
          options,
          platform,
+         platform_match,
          require_digest,
          fallback,
          depth,
@@ -1325,6 +1338,7 @@ defmodule Regc.Backend.Registry do
       child_reference,
       options,
       platform,
+      platform_match,
       require_digest,
       fallback,
       descriptor,
@@ -1340,6 +1354,7 @@ defmodule Regc.Backend.Registry do
          descriptors,
          options,
          platform,
+         platform_match,
          require_digest,
          fallback,
          depth,
@@ -1362,6 +1377,7 @@ defmodule Regc.Backend.Registry do
                descriptor,
                options,
                platform,
+               platform_match,
                require_digest,
                fallback,
                depth,
@@ -1451,7 +1467,7 @@ defmodule Regc.Backend.Registry do
       {:ok,
        %ManifestMetadata{
          reference: reference,
-         digest: header_digest || reference.digest || (expected && expected.digest),
+         digest: reference.digest || (expected && expected.digest) || header_digest,
          size: header_size || (expected && expected.size),
          media_type: media_type,
          status: response.status,
@@ -1693,11 +1709,11 @@ defmodule Regc.Backend.Registry do
       not is_boolean(Keyword.get(opts, :fallback, true)) ->
         Error.result(:manifest_head, :invalid_option, "fallback must be a boolean")
 
-      Keyword.get(opts, :platform_match, :exact) != :exact ->
+      Keyword.get(opts, :platform_match, :exact) not in [:exact, :compatible_best] ->
         Error.result(
           :manifest_head,
           :invalid_option,
-          "platform_match must currently be :exact"
+          "platform_match must be :exact or :compatible_best"
         )
 
       true ->
@@ -1739,14 +1755,27 @@ defmodule Regc.Backend.Registry do
   defp validate_digest_sources(sources, reference, request) do
     digests = Enum.filter(sources, fn {_source, digest} -> is_binary(digest) end)
 
-    case Enum.uniq_by(digests, fn {_source, digest} -> String.downcase(digest) end) do
-      [] ->
-        :ok
+    with nil <-
+           Enum.find(digests, fn {_source, digest} ->
+             match?({:error, _reason}, Digest.parse(digest))
+           end),
+         nil <- conflicting_digest_group(digests) do
+      :ok
+    else
+      {source, invalid_digest} ->
+        Error.result(
+          :manifest_head,
+          :invalid_digest,
+          "manifest digest metadata is invalid",
+          operation: :manifest_head,
+          method: :head,
+          url: request.url,
+          reference: reference,
+          digest: invalid_digest,
+          details: %{source: source}
+        )
 
-      [_one] ->
-        :ok
-
-      conflicting ->
+      conflicting when is_list(conflicting) ->
         Error.result(
           :manifest_head,
           :digest_mismatch,
@@ -1758,6 +1787,18 @@ defmodule Regc.Backend.Registry do
           details: %{sources: Map.new(conflicting)}
         )
     end
+  end
+
+  defp conflicting_digest_group(digests) do
+    digests
+    |> Enum.group_by(fn {_source, digest} ->
+      {:ok, algorithm, _encoded} = Digest.parse(digest)
+      algorithm
+    end)
+    |> Enum.find_value(fn {_algorithm, sources} ->
+      if Enum.uniq_by(sources, fn {_source, digest} -> digest end) |> length() > 1,
+        do: sources
+    end)
   end
 
   defp validate_head_size(nil, _expected, _reference, _request), do: :ok

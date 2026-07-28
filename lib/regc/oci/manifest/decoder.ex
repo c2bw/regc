@@ -29,7 +29,7 @@ defmodule Regc.Oci.Manifest.Decoder do
            ) do
       descriptor = %Descriptor{
         media_type: media_type,
-        digest: Digest.compute(response.body),
+        digest: descriptor_digest(response, reference, expected),
         size: byte_size(response.body)
       }
 
@@ -45,6 +45,28 @@ defmodule Regc.Oci.Manifest.Decoder do
            headers: response.headers
          })
        )}
+    end
+  end
+
+  defp descriptor_digest(response, reference, expected) do
+    [
+      reference.digest,
+      expected && expected.digest,
+      Map.get(response.headers, "docker-content-digest")
+    ]
+    |> Enum.find_value(fn
+      digest when is_binary(digest) ->
+        case Digest.compute_for(response.body, digest) do
+          {:ok, actual} -> actual
+          {:error, _reason} -> nil
+        end
+
+      _missing ->
+        nil
+    end)
+    |> case do
+      nil -> Digest.compute(response.body)
+      digest -> digest
     end
   end
 
