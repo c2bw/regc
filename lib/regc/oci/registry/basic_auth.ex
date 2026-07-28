@@ -5,6 +5,7 @@ defmodule Regc.Oci.Registry.BasicAuth do
   alias Regc.Oci.{Options, Reference}
   alias Regc.Oci.Registry.{Auth, Subject, TransportPolicy}
   alias Regc.Oci.Transport.{Request, Response}
+  alias Regc.Registry.AuthCache
 
   @basic_challenge ~r/(?:\A|,)[\t ]*Basic(?:[\t ]|\z)/i
 
@@ -21,13 +22,36 @@ defmodule Regc.Oci.Registry.BasicAuth do
       case Credential.fetch(options.credentials, Host.credential_name(reference)) do
         {:ok, %Credential{username: username, password: password}}
         when is_binary(username) and is_binary(password) ->
-          close_response(response)
-
           encoded = Base.encode64(username <> ":" <> password)
 
-          request
-          |> Auth.authorize("Basic " <> encoded)
-          |> TransportPolicy.request(options, reference, subject)
+          key =
+            AuthCache.key(
+              request,
+              reference,
+              credential(username, password),
+              options.auth_actions
+            )
+
+          if request_has_basic?(request, encoded) do
+            AuthCache.delete(options.client_state, key)
+            {:ok, response}
+          else
+            with :ok <- replayable(request, response, reference, subject) do
+              close_response(response)
+
+              AuthCache.put(options.client_state, key, %{scheme: :basic})
+
+              result =
+                request
+                |> Auth.authorize("Basic " <> encoded)
+                |> TransportPolicy.request(options, reference, subject)
+
+              if match?({:ok, %Response{status: 401}}, result),
+                do: AuthCache.delete(options.client_state, key)
+
+              result
+            end
+          end
 
         {:ok, %Credential{}} ->
           {:ok, response}
@@ -73,4 +97,30 @@ defmodule Regc.Oci.Registry.BasicAuth do
   end
 
   defp close_response(_response), do: :ok
+
+  defp replayable(%Request{} = request, response, reference, subject) do
+    if Request.replayable?(request) do
+      :ok
+    else
+      close_response(response)
+
+      Subject.fetch_error(
+        subject,
+        :non_replayable_body,
+        "authentication challenge requires replaying a one-shot request body",
+        reference,
+        cause: :non_replayable_body
+      )
+    end
+  end
+
+  defp request_has_basic?(request, encoded) do
+    Enum.any?(request.headers, fn {name, value} ->
+      String.downcase(to_string(name)) == "authorization" and
+        value == "Basic " <> encoded
+    end)
+  end
+
+  defp credential(username, password),
+    do: %Credential{username: username, password: password}
 end

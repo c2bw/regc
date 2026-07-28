@@ -5,6 +5,7 @@ defmodule Regc.Oci.Registry.Auth do
   alias Regc.Oci.{Options, Reference}
   alias Regc.Oci.Registry.{BasicAuth, BearerAuth, BearerChallenge, Subject}
   alias Regc.Oci.Transport.{Request, Response}
+  alias Regc.Registry.{AuthCache, TokenCache}
 
   @spec prepare(Request.t(), Options.t(), Reference.t(), Subject.t()) ::
           {:ok, Request.t()} | {:error, Regc.Oci.Error.t()}
@@ -18,11 +19,11 @@ defmodule Regc.Oci.Registry.Auth do
       {:ok, %Credential{registry_token: token}} when is_binary(token) ->
         {:ok, authorize(request, "Bearer " <> token)}
 
-      {:ok, %Credential{}} ->
-        {:ok, request}
+      {:ok, %Credential{} = credential} ->
+        {:ok, prepare_cached(request, options, reference, credential)}
 
       :none ->
-        {:ok, request}
+        {:ok, prepare_cached(request, options, reference, %Credential{})}
 
       {:error, reason} ->
         Subject.fetch_error(
@@ -70,5 +71,42 @@ defmodule Regc.Oci.Registry.Auth do
       |> Enum.reject(fn {name, _value} -> String.downcase(to_string(name)) == "authorization" end)
 
     %{request | headers: [{"authorization", value} | headers]}
+  end
+
+  defp prepare_cached(request, options, reference, credential) do
+    key = AuthCache.key(request, reference, credential, options.auth_actions)
+
+    case AuthCache.get(options.client_state, key) do
+      {:ok, %{scheme: :bearer, token_key: token_key}} ->
+        case TokenCache.get(options.client_state, token_key) do
+          {:ok, token} ->
+            authorize(request, "Bearer " <> token.token)
+
+          _stale_or_missing ->
+            AuthCache.delete(options.client_state, key)
+            request
+        end
+
+      {:ok, %{scheme: :basic}} ->
+        basic_authorize(request, credential, options, key)
+
+      :miss ->
+        request
+    end
+  end
+
+  defp basic_authorize(
+         request,
+         %Credential{username: username, password: password},
+         _options,
+         _key
+       )
+       when is_binary(username) and is_binary(password) do
+    authorize(request, "Basic " <> Base.encode64(username <> ":" <> password))
+  end
+
+  defp basic_authorize(request, _credential, options, key) do
+    AuthCache.delete(options.client_state, key)
+    request
   end
 end

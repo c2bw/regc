@@ -19,6 +19,15 @@ defmodule Regc.Client.State do
   @spec token_delete(pid(), term()) :: :ok
   def token_delete(pid, key), do: call(pid, {:token_delete, key}, :ok)
 
+  @spec auth_get(pid(), term()) :: {:ok, map()} | :miss
+  def auth_get(pid, key), do: call(pid, {:auth_get, key}, :miss)
+
+  @spec auth_put(pid(), term(), map()) :: :ok
+  def auth_put(pid, key, value), do: call(pid, {:auth_put, key, value}, :ok)
+
+  @spec auth_delete(pid(), term()) :: :ok
+  def auth_delete(pid, key), do: call(pid, {:auth_delete, key}, :ok)
+
   @spec checkout(pid(), term(), pos_integer(), number(), timeout()) ::
           {:ok, reference()} | {:error, :deadline_exceeded}
   def checkout(pid, key, concurrency, rate, timeout) do
@@ -83,6 +92,7 @@ defmodule Regc.Client.State do
       {:ok,
        %{
          tokens: %{},
+         auth: %{},
          limiters: %{},
          leases: %{},
          monitors: %{},
@@ -115,6 +125,24 @@ defmodule Regc.Client.State do
 
   def handle_call({:token_delete, key}, _from, state) do
     {:reply, :ok, update_in(state.tokens, &Map.delete(&1, key))}
+  end
+
+  def handle_call({:auth_get, key}, _from, state) do
+    result =
+      case Map.fetch(state.auth, key) do
+        {:ok, value} -> {:ok, value}
+        :error -> :miss
+      end
+
+    {:reply, result, state}
+  end
+
+  def handle_call({:auth_put, key, value}, _from, state) do
+    {:reply, :ok, put_in(state, [:auth, key], value)}
+  end
+
+  def handle_call({:auth_delete, key}, _from, state) do
+    {:reply, :ok, update_in(state.auth, &Map.delete(&1, key))}
   end
 
   def handle_call({:connection_checkout, key, addresses, owner}, _from, state) do

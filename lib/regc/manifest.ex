@@ -26,6 +26,37 @@ defmodule Regc.Manifest do
     end
   end
 
+  @doc """
+  Pushes exact manifest bytes.
+
+  A decoded `Regc.Oci.Manifest` preserves its original bytes and media type.
+  Binary or map inputs require `:media_type` unless the map contains a
+  `mediaType` field.
+  """
+  @spec put(
+          Client.t(),
+          String.t() | Regc.Oci.Reference.t(),
+          Regc.Oci.Manifest.t() | binary() | map(),
+          keyword()
+        ) :: {:ok, Regc.Manifest.Metadata.t()} | {:error, Regc.Error.t()}
+  def put(%Client{} = client, reference, manifest, opts \\ []) do
+    with {:ok, backend} <- Client.backend(client, scheme(reference)) do
+      backend.manifest_put(client, reference, manifest, opts)
+    end
+  end
+
+  @doc """
+  Deletes a manifest by digest. Deleting by tag is intentionally handled by
+  `Regc.Tag.delete/3`.
+  """
+  @spec delete(Client.t(), String.t() | Regc.Oci.Reference.t(), keyword()) ::
+          :ok | {:error, Regc.Error.t()}
+  def delete(%Client{} = client, reference, opts \\ []) do
+    with {:ok, backend} <- Client.backend(client, scheme(reference)) do
+      backend.manifest_delete(client, reference, opts)
+    end
+  end
+
   defp scheme(%Regc.Oci.Reference{scheme: scheme}), do: scheme
 
   defp scheme(reference) when is_binary(reference) do

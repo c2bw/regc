@@ -25,6 +25,24 @@ defmodule Regc.Oci.Registry.RequestBuilder do
   end
 
   @doc false
+  @spec upload(
+          Reference.t(),
+          non_neg_integer(),
+          Request.method(),
+          keyword()
+        ) :: Request.t()
+  def upload(%Reference{} = reference, max_bytes, method \\ :post, query \\ []) do
+    request = request(reference, "blobs/uploads/", max_bytes, "application/json", method)
+
+    url =
+      if query == [],
+        do: request.url,
+        else: request.url <> "?" <> URI.encode_query(query)
+
+    %{request | url: url}
+  end
+
+  @doc false
   @spec listing(Reference.t(), String.t(), non_neg_integer(), keyword()) :: Request.t()
   def listing(%Reference{} = reference, endpoint, max_bytes, opts \\ []) do
     query = Keyword.get(opts, :query, [])

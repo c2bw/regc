@@ -6,7 +6,7 @@ defmodule Regc.Oci.Registry.BearerAuth do
   alias Regc.Oci.Registry.{Auth, BearerChallenge, Subject, TransportPolicy}
   alias Regc.Oci.Registry.BearerAuth.RealmPolicy
   alias Regc.Oci.Transport.{Request, Response}
-  alias Regc.Registry.TokenCache
+  alias Regc.Registry.{AuthCache, TokenCache}
 
   @max_token_bytes 64 * 1024
   @min_token_life_seconds 60
@@ -25,7 +25,8 @@ defmodule Regc.Oci.Registry.BearerAuth do
       ) do
     case challenge(headers) do
       {:ok, challenge} ->
-        with {:ok, credential} <- credential(options, reference, subject),
+        with :ok <- replayable(request, response, reference, subject),
+             {:ok, credential} <- credential(options, reference, subject),
              {:ok, context} <-
                context(
                  challenge,
@@ -57,7 +58,17 @@ defmodule Regc.Oci.Registry.BearerAuth do
   defp authenticate_context(context, request, options, reference, subject) do
     case TokenCache.get(options.client_state, context.cache_key) do
       {:ok, token} ->
-        request_with_token(token, true, context, request, options, reference, subject)
+        if request_has_bearer?(request, token.token) do
+          TokenCache.delete(options.client_state, context.cache_key)
+          AuthCache.delete(options.client_state, context.preauth_key)
+
+          with {:ok, fresh} <-
+                 request_token(context, token.refresh_token, options, reference, subject) do
+            request_with_token(fresh, false, context, request, options, reference, subject)
+          end
+        else
+          request_with_token(token, true, context, request, options, reference, subject)
+        end
 
       {:stale, token} ->
         with {:ok, fresh} <-
@@ -81,6 +92,11 @@ defmodule Regc.Oci.Registry.BearerAuth do
          reference,
          subject
        ) do
+    AuthCache.put(options.client_state, context.preauth_key, %{
+      scheme: :bearer,
+      token_key: context.cache_key
+    })
+
     result =
       request
       |> Auth.authorize("Bearer " <> token.token)
@@ -90,17 +106,35 @@ defmodule Regc.Oci.Registry.BearerAuth do
       {true, {:ok, %Response{status: 401} = response}} ->
         close_response(response)
         TokenCache.delete(options.client_state, context.cache_key)
+        AuthCache.delete(options.client_state, context.preauth_key)
 
         with {:ok, fresh} <-
                request_token(context, token.refresh_token, options, reference, subject) do
+          AuthCache.put(options.client_state, context.preauth_key, %{
+            scheme: :bearer,
+            token_key: context.cache_key
+          })
+
           request
           |> Auth.authorize("Bearer " <> fresh.token)
           |> TransportPolicy.request(options, reference, subject)
         end
 
+      {_cached, {:ok, %Response{status: 401}} = unauthorized} ->
+        TokenCache.delete(options.client_state, context.cache_key)
+        AuthCache.delete(options.client_state, context.preauth_key)
+        unauthorized
+
       _other ->
         result
     end
+  end
+
+  defp request_has_bearer?(request, token) do
+    Enum.any?(request.headers, fn {name, value} ->
+      String.downcase(to_string(name)) == "authorization" and
+        value == "Bearer " <> token
+    end)
   end
 
   defp request_token(context, stale_refresh_token, options, reference, subject) do
@@ -149,7 +183,7 @@ defmodule Regc.Oci.Registry.BearerAuth do
   defp context(challenge, credential, response, request, options, reference, subject) do
     with {:ok, uri, resolved_addresses} <-
            RealmPolicy.validate(challenge.realm, response, request, options) do
-      scopes = scopes(reference, subject, options.auth_actions)
+      scopes = scopes(request, reference, subject, options.auth_actions)
 
       {:ok,
        %{
@@ -159,6 +193,13 @@ defmodule Regc.Oci.Registry.BearerAuth do
              challenge.service,
              credential,
              scopes
+           ),
+         preauth_key:
+           AuthCache.key(
+             request,
+             reference,
+             credential,
+             options.auth_actions
            ),
          challenge: challenge,
          credential: credential,
@@ -290,10 +331,18 @@ defmodule Regc.Oci.Registry.BearerAuth do
 
   defp challenge(_headers), do: :error
 
-  defp scopes(_reference, %Subject{kind: :catalog}, _actions),
+  defp scopes(_request, _reference, %Subject{kind: :catalog}, _actions),
     do: ["registry:catalog:*"]
 
-  defp scopes(reference, _subject, actions) do
+  defp scopes(%Request{metadata: %{auth_scopes: scopes}}, _reference, _subject, _actions)
+       when is_list(scopes) and scopes != [] do
+    scopes
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp scopes(_request, reference, _subject, actions) do
     normalized_actions =
       @action_order
       |> Enum.filter(&(&1 in actions))
@@ -413,4 +462,20 @@ defmodule Regc.Oci.Registry.BearerAuth do
   end
 
   defp close_response(_response), do: :ok
+
+  defp replayable(%Request{} = request, response, reference, subject) do
+    if Request.replayable?(request) do
+      :ok
+    else
+      close_response(response)
+
+      Subject.fetch_error(
+        subject,
+        :non_replayable_body,
+        "authentication challenge requires replaying a one-shot request body",
+        reference,
+        cause: :non_replayable_body
+      )
+    end
+  end
 end

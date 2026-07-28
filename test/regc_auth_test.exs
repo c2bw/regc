@@ -158,6 +158,107 @@ defmodule Regc.AuthTest do
     assert :counters.get(token_requests, 1) == 1
   end
 
+  test "refreshes a rejected preauthorized bearer token without resending it" do
+    body = TestFixtures.image_manifest()
+    token_requests = :counters.new(1, [])
+    stale_requests = :counters.new(1, [])
+    registry_requests = :counters.new(1, [])
+
+    transport = fn request ->
+      if String.contains?(request.url, "/token?") do
+        :counters.add(token_requests, 1, 1)
+
+        token =
+          if :counters.get(token_requests, 1) == 1,
+            do: "stale-token",
+            else: "fresh-token"
+
+        {:ok,
+         %Response{
+           status: 200,
+           body: JSON.encode!(%{"token" => token, "expires_in" => 300}),
+           headers: %{}
+         }}
+      else
+        :counters.add(registry_requests, 1, 1)
+
+        cond do
+          {"authorization", "Bearer stale-token"} in request.headers ->
+            :counters.add(stale_requests, 1, 1)
+
+            if :counters.get(stale_requests, 1) == 1,
+              do: manifest_response(body),
+              else: bearer_challenge()
+
+          {"authorization", "Bearer fresh-token"} in request.headers ->
+            manifest_response(body)
+
+          true ->
+            bearer_challenge()
+        end
+      end
+    end
+
+    client = Client.new(transport: transport, max_retries: 0)
+
+    assert {:ok, _manifest} = Manifest.get(client, @reference)
+    assert {:ok, _manifest} = Manifest.get(client, @reference)
+
+    assert :counters.get(token_requests, 1) == 2
+    assert :counters.get(stale_requests, 1) == 2
+    assert :counters.get(registry_requests, 1) == 4
+  end
+
+  test "drops rejected preauthorized Basic credentials without a duplicate retry" do
+    body = TestFixtures.image_manifest()
+    authorized_requests = :counters.new(1, [])
+    all_requests = :counters.new(1, [])
+    basic = "Basic " <> Base.encode64("user:password")
+
+    transport = fn request ->
+      :counters.add(all_requests, 1, 1)
+
+      if {"authorization", basic} in request.headers do
+        :counters.add(authorized_requests, 1, 1)
+
+        if :counters.get(authorized_requests, 1) == 2 do
+          {:ok,
+           %Response{
+             status: 401,
+             body: "",
+             headers: %{"www-authenticate" => ~s(Basic realm="private")}
+           }}
+        else
+          manifest_response(body)
+        end
+      else
+        {:ok,
+         %Response{
+           status: 401,
+           body: "",
+           headers: %{"www-authenticate" => ~s(Basic realm="private")}
+         }}
+      end
+    end
+
+    client =
+      Client.new(
+        credentials: {:basic, "user", "password"},
+        transport: transport,
+        max_retries: 0
+      )
+
+    assert {:ok, _manifest} = Manifest.get(client, @reference)
+
+    assert {:error, %Regc.Error{code: :unauthorized}} =
+             Manifest.get(client, @reference)
+
+    assert {:ok, _manifest} = Manifest.get(client, @reference)
+
+    assert :counters.get(authorized_requests, 1) == 3
+    assert :counters.get(all_requests, 1) == 5
+  end
+
   test "requests pull and push scope without sharing the pull-only cache entry" do
     test_process = self()
 

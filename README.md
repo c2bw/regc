@@ -1,9 +1,11 @@
 # Regc
 
-Regc validates OCI and Docker image metadata without pulling image layers.
-It can check whether a tag points to valid manifest content, list the platforms
-advertised by a multi-platform image, resolve an exact or best-compatible
-platform, and retrieve its verified image configuration.
+Regc is an OCI and Docker registry library with strict content verification.
+It provides reusable clients, manifest and blob reads and writes, registry
+listings, authentication, and streamed transfers. Its image helpers can check
+whether a tag points to valid manifest content without pulling image layers,
+resolve an exact or best-compatible platform, and retrieve a verified image
+configuration.
 
 ## Installation
 
@@ -154,6 +156,57 @@ support the Referrers API, Regc uses the OCI digest-tag fallback convention:
     artifact_type: "application/vnd.example.sbom"
   )
 ```
+
+### Registry writes
+
+Manifest uploads preserve exact bytes and verify any requested, descriptor,
+or response digest:
+
+```elixir
+{:ok, metadata} =
+  Regc.Manifest.put(client, "registry.example.com/team/app:release", raw_manifest,
+    media_type: "application/vnd.oci.image.manifest.v1+json"
+  )
+
+:ok =
+  Regc.Manifest.delete(
+    client,
+    "registry.example.com/team/app@#{metadata.digest}"
+  )
+```
+
+Blob uploads accept replayable binaries and iodata, one-shot streams, or
+replayable producer functions. When a digest is known, Regc first attempts an
+anonymous mount, uses a monolithic upload when appropriate, and falls back to
+a fresh chunked upload for replayable sources:
+
+```elixir
+{:ok, descriptor} =
+  Regc.Blob.put(
+    client,
+    "registry.example.com/team/app",
+    {:stream, source_stream},
+    chunk_size: 4 * 1024 * 1024,
+    progress: fn event -> send(progress_process, event) end
+  )
+
+:ok =
+  Regc.Blob.mount(
+    client,
+    "registry.example.com/team/target",
+    "registry.example.com/team/source",
+    descriptor
+  )
+```
+
+For explicit resumable control, `Regc.Blob.Upload` exposes upload start,
+status, chunk, finalize, and cancel operations. Upload locations are
+revalidated whenever a registry rotates them, and cross-origin credentials
+are isolated.
+
+`Regc.Tag.delete/3` deletes only the selected tag. It tries the native tag
+delete operation first and, by default, uses a temporary replacement manifest
+when compatibility fallback is needed.
 
 ## Check a tag
 
@@ -328,8 +381,8 @@ For any other plaintext registry, both the `http://` scheme and
 `allow_insecure: true` are required unless that host has `tls: :disabled`.
 
 Redirects are followed within a bounded request chain. HTTPS targets are
-accepted; plaintext targets still require `allow_insecure: true`, except when
-both endpoints are local development hosts. Authorization, proxy
+accepted; plaintext targets still require `allow_insecure: true`, a host with
+`tls: :disabled`, or two local development endpoints. Authorization, proxy
 authorization, and cookie headers are removed when the redirect changes
 origin. Redirects from public hosts to targets that resolve to non-global
 addresses, including private, loopback, link-local, and special-use ranges,
@@ -411,7 +464,10 @@ Supported:
 - anonymous, Basic, Bearer, refresh-token, and direct-token registry access;
 - reusable clients with token caching, connection pooling, host aliases,
   mirrors, custom TLS, retries, and per-host request limits;
-- manifest and blob `GET`/`HEAD`, including streamed verified blobs;
+- manifest `GET`/`HEAD`/`PUT`/`DELETE`;
+- blob `GET`/`HEAD`/`PUT`/mount/`DELETE`, including streamed verified reads,
+  monolithic uploads, and resumable chunked upload sessions;
+- native and compatibility-fallback tag deletion;
 - paginated tags, repository catalog, and OCI referrers with fallback;
 - OCI image indexes and image manifests;
 - Docker manifest lists and schema-2 image manifests;
@@ -421,7 +477,6 @@ Supported:
 
 Not currently supported:
 
-- manifest and blob writes or deletion;
 - image graph copying and retagging;
 - local OCI image-layout storage; or
 - artifact copy and mutation APIs.
