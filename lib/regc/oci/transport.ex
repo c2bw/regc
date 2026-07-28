@@ -34,6 +34,8 @@ defmodule Regc.Oci.Transport do
     :invalid_chunk_size,
     :invalid_chunk_terminator,
     :invalid_body_length,
+    :non_replayable_body,
+    :request_body_suspended,
     :unsupported_protocol_switch,
     :too_many_informational_responses
   ]
@@ -43,12 +45,18 @@ defmodule Regc.Oci.Transport do
     :invalid_url,
     :invalid_redirect,
     :invalid_option,
+    :invalid_request,
+    :invalid_request_body,
+    :invalid_body_length,
     :invalid_resolver_result,
     :options,
+    :request_body_factory,
+    :request_body_stream,
     :too_many_redirects,
     :redirect_loop,
     :private_redirect,
-    :insecure_redirect
+    :insecure_redirect,
+    :unsupported_response_mode
   ]
 
   @non_retryable_tls_alerts [

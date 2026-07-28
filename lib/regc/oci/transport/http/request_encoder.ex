@@ -4,6 +4,14 @@ defmodule Regc.Oci.Transport.Http.RequestEncoder do
   alias Regc.Oci.Transport.Request
 
   @unsafe_request_target ~r/[\x00-\x20\x7F]/
+  @methods %{
+    head: "HEAD",
+    get: "GET",
+    post: "POST",
+    put: "PUT",
+    patch: "PATCH",
+    delete: "DELETE"
+  }
 
   @spec parse_url(String.t()) :: {:ok, URI.t()} | {:error, term()}
   def parse_url(url) do
@@ -24,17 +32,24 @@ defmodule Regc.Oci.Transport.Http.RequestEncoder do
       is_nil(uri.userinfo) and valid_port?(uri.port) and safe_request_target?(uri)
   end
 
-  @spec encode(Request.t(), URI.t()) :: iodata()
-  def encode(%Request{} = request, %URI{} = uri) do
+  @spec encode(Request.t(), URI.t(), [{String.t(), String.t()}]) :: iodata()
+  def encode(%Request{} = request, %URI{} = uri, body_headers \\ []) do
     headers =
       request.headers
       |> Enum.reject(fn {name, _value} ->
-        String.downcase(to_string(name)) in ["host", "connection"]
+        String.downcase(to_string(name)) in [
+          "host",
+          "connection",
+          "content-length",
+          "transfer-encoding"
+        ]
       end)
+      |> Enum.concat(body_headers)
       |> Enum.concat([{"host", host_header(uri)}, {"connection", "close"}])
 
     [
-      "GET ",
+      method(request.method),
+      " ",
       request_target(uri),
       " HTTP/1.1\r\n",
       Enum.map(headers, fn {name, value} ->
@@ -42,6 +57,13 @@ defmodule Regc.Oci.Transport.Http.RequestEncoder do
       end),
       "\r\n"
     ]
+  end
+
+  defp method(method) do
+    case Map.fetch(@methods, method) do
+      {:ok, encoded} -> encoded
+      :error -> raise ArgumentError, "HTTP request method is invalid"
+    end
   end
 
   defp valid_port?(port), do: is_integer(port) and port in 1..65_535
