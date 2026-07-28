@@ -22,7 +22,8 @@ defmodule Regc.Oci.Transport.Reader do
   @enforce_keys [:pid, :deadline]
   defstruct [:pid, :deadline]
 
-  @type t :: %__MODULE__{pid: pid() | nil, deadline: Deadline.t()}
+  @type deadline :: integer() | :infinity
+  @type t :: %__MODULE__{pid: pid() | nil, deadline: deadline()}
   @type read_result :: {:ok, binary()} | :eof | {:error, term()}
 
   defmodule Error do
@@ -37,7 +38,7 @@ defmodule Regc.Oci.Transport.Reader do
   end
 
   @doc false
-  @spec open(Socket.t(), map(), Deadline.t(), (Socket.t() -> :ok) | nil) ::
+  @spec open(Socket.t(), map(), deadline(), (Socket.t() -> :ok) | nil) ::
           {:ok, t(), :close | :transferred} | {:error, term()}
   def open(socket, headers, deadline, release \\ nil) do
     with {:ok, framing} <- framing(headers) do

@@ -3,15 +3,17 @@ defmodule Regc.Oci.MediaType do
 
   @oci_index "application/vnd.oci.image.index.v1+json"
   @oci_manifest "application/vnd.oci.image.manifest.v1+json"
+  @oci_artifact "application/vnd.oci.artifact.manifest.v1+json"
   @oci_config "application/vnd.oci.image.config.v1+json"
   @docker_index "application/vnd.docker.distribution.manifest.list.v2+json"
   @docker_manifest "application/vnd.docker.distribution.manifest.v2+json"
   @docker_config "application/vnd.docker.container.image.v1+json"
 
-  @manifest_types [@oci_index, @oci_manifest, @docker_index, @docker_manifest]
+  @manifest_types [@oci_index, @oci_manifest, @oci_artifact, @docker_index, @docker_manifest]
   @index_types [@oci_index, @docker_index]
   @image_types [@oci_manifest, @docker_manifest]
-  @oci_types [@oci_index, @oci_manifest]
+  @artifact_types [@oci_artifact]
+  @oci_types [@oci_index, @oci_manifest, @oci_artifact]
 
   @image_families %{
     @oci_manifest => %{
@@ -39,13 +41,18 @@ defmodule Regc.Oci.MediaType do
   @spec manifest_types() :: [String.t()]
   def manifest_types, do: @manifest_types
 
-  @spec manifest_kind(term()) :: {:ok, :index | :image} | :error
+  @spec manifest_kind(term()) :: {:ok, :index | :image | :artifact} | :error
   def manifest_kind(media_type) when media_type in @index_types, do: {:ok, :index}
   def manifest_kind(media_type) when media_type in @image_types, do: {:ok, :image}
+  def manifest_kind(media_type) when media_type in @artifact_types, do: {:ok, :artifact}
   def manifest_kind(_media_type), do: :error
 
   @spec supported_manifest?(term()) :: boolean()
   def supported_manifest?(media_type), do: media_type in @manifest_types
+
+  @spec image_graph_manifest?(term()) :: boolean()
+  def image_graph_manifest?(media_type),
+    do: media_type in @index_types or media_type in @image_types
 
   @spec index?(term()) :: boolean()
   def index?(media_type), do: media_type in @index_types

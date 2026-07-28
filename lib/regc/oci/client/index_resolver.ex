@@ -123,7 +123,7 @@ defmodule Regc.Oci.Client.IndexResolver do
   end
 
   defp supported_descriptors(descriptors) do
-    Enum.filter(descriptors, &MediaType.supported_manifest?(&1.media_type))
+    Enum.filter(descriptors, &MediaType.image_graph_manifest?(&1.media_type))
   end
 
   defp error(code, message, reference) do

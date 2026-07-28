@@ -31,10 +31,13 @@ defmodule Regc.Blob.Reader do
   end
 
   @doc false
-  @spec open(TransportReader.t() | binary(), Descriptor.t(), Regc.Blob.Metadata.t()) ::
+  @spec open(
+          TransportReader.t() | binary() | {:file, Path.t()},
+          Descriptor.t(),
+          Regc.Blob.Metadata.t()
+        ) ::
           {:ok, t()} | {:error, Regc.Error.t()}
-  def open(source, %Descriptor{} = descriptor, %Regc.Blob.Metadata{} = metadata)
-      when is_binary(source) or is_struct(source, TransportReader) do
+  def open(source, %Descriptor{} = descriptor, %Regc.Blob.Metadata{} = metadata) do
     expected_digests =
       [
         {:descriptor, descriptor.digest},
@@ -43,10 +46,13 @@ defmodule Regc.Blob.Reader do
       |> Enum.uniq_by(fn {_source, digest} -> digest end)
 
     with {:ok, algorithms} <- parse_digests(expected_digests),
+         {:ok, prepared_source} <- prepare_source(source, descriptor),
          {:ok, pid} <-
-           GenServer.start(
-             __MODULE__,
-             {normalize_source(source), descriptor, expected_digests, algorithms}
+           start_reader(
+             prepared_source,
+             descriptor,
+             expected_digests,
+             algorithms
            ) do
       {:ok, %__MODULE__{pid: pid, metadata: metadata}}
     end
@@ -109,6 +115,16 @@ defmodule Regc.Blob.Reader do
   end
 
   @impl GenServer
+  def init({{:file_path, path}, descriptor, expected_digests, algorithms}) do
+    case File.open(path, [:read, :binary, :raw]) do
+      {:ok, file} ->
+        init({{:file_io, file}, descriptor, expected_digests, algorithms})
+
+      {:error, reason} ->
+        {:stop, {:file_open_failed, reason}}
+    end
+  end
+
   def init({source, descriptor, expected_digests, algorithms}) do
     {:ok,
      %{
@@ -211,6 +227,14 @@ defmodule Regc.Blob.Reader do
     end
   end
 
+  defp source_read({:file_io, file}, max_bytes) do
+    case IO.binread(file, max_bytes) do
+      data when is_binary(data) -> {:ok, data, {:file_io, file}}
+      :eof -> :eof
+      {:error, reason} -> {:error, {:file, reason}}
+    end
+  end
+
   defp verify(state) do
     actual_digests =
       Map.new(state.hashes, fn {algorithm, hash} ->
@@ -263,6 +287,11 @@ defmodule Regc.Blob.Reader do
     %{state | source: :closed}
   end
 
+  defp close_source(%{source: {:file_io, file}} = state) do
+    _ = File.close(file)
+    %{state | source: :closed}
+  end
+
   defp close_source(state), do: state
 
   defp size_error(descriptor, actual) do
@@ -289,8 +318,57 @@ defmodule Regc.Blob.Reader do
   defp source_error_code(:deadline_exceeded), do: :deadline_exceeded
   defp source_error_code(_reason), do: :transport_error
 
-  defp normalize_source(source) when is_binary(source), do: {:binary, source, 0}
-  defp normalize_source(%TransportReader{} = reader), do: {:transport, reader}
+  defp prepare_source(source, _descriptor) when is_binary(source),
+    do: {:ok, {:binary, source, 0}}
+
+  defp prepare_source(%TransportReader{} = reader, _descriptor),
+    do: {:ok, {:transport, reader}}
+
+  defp prepare_source({:file, path}, _descriptor) when is_binary(path),
+    do: {:ok, {:file_path, path}}
+
+  defp prepare_source(_source, descriptor) do
+    Regc.Error.result(
+      :blob_fetch,
+      :invalid_body,
+      "blob reader source is invalid",
+      digest: descriptor.digest
+    )
+  end
+
+  defp start_reader(source, descriptor, expected_digests, algorithms) do
+    case GenServer.start(
+           __MODULE__,
+           {source, descriptor, expected_digests, algorithms}
+         ) do
+      {:ok, pid} ->
+        {:ok, pid}
+
+      {:error, {:file_open_failed, reason}} ->
+        Regc.Error.result(
+          :blob_fetch,
+          :file_error,
+          "blob file could not be opened",
+          digest: descriptor.digest,
+          cause: reason
+        )
+
+      {:error, reason} ->
+        close_prepared_source(source)
+
+        Regc.Error.result(
+          :blob_fetch,
+          :reader_start_failed,
+          "blob reader could not be started",
+          digest: descriptor.digest,
+          cause: reason
+        )
+    end
+  end
+
+  defp close_prepared_source({:transport, reader}), do: TransportReader.close(reader)
+  defp close_prepared_source({:file_io, file}), do: File.close(file)
+  defp close_prepared_source(_source), do: :ok
 
   defp digest_mismatch(expected_digests, actual_digests) do
     Enum.find_value(expected_digests, fn {source, expected} ->

@@ -5,7 +5,7 @@ defmodule Regc.Oci.Manifest.MediaClassifier do
   alias Regc.Oci.Transport.Response
 
   @spec classify(Response.t(), map(), Descriptor.t() | nil, Reference.t()) ::
-          {:ok, String.t(), :image | :index} | {:error, Error.t()}
+          {:ok, String.t(), :image | :index | :artifact} | {:error, Error.t()}
   def classify(%Response{} = response, document, expected, %Reference{} = reference) do
     content_type =
       response.headers

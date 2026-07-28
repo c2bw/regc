@@ -8,6 +8,7 @@ defmodule Regc.Oci.ManifestTest do
 
   @oci_config "application/vnd.oci.image.config.v1+json"
   @oci_manifest "application/vnd.oci.image.manifest.v1+json"
+  @oci_artifact "application/vnd.oci.artifact.manifest.v1+json"
 
   test "rejects malformed inline descriptor data without raising" do
     manifest_body =
@@ -103,5 +104,76 @@ defmodule Regc.Oci.ManifestTest do
                 cause: {:invalid_option, ^option}
               }} = Manifest.fetch(reference, options)
     end
+  end
+
+  test "decodes OCI artifact manifests with blobs and a subject" do
+    blob = descriptor_for("sbom", "application/vnd.example.sbom")
+    subject = descriptor_for("subject", @oci_manifest)
+
+    body =
+      JSON.encode!(%{
+        "schemaVersion" => 2,
+        "mediaType" => @oci_artifact,
+        "artifactType" => "application/vnd.example.sbom",
+        "blobs" => [blob],
+        "subject" => subject,
+        "annotations" => %{"org.example.kind" => "test"}
+      })
+
+    {:ok, reference} = Reference.parse("registry.example.com/team/app:artifact")
+
+    assert {:ok, manifest} =
+             Manifest.fetch(
+               reference,
+               transport: fn _request ->
+                 {:ok,
+                  %Response{
+                    status: 200,
+                    headers: %{"content-type" => @oci_artifact},
+                    body: body
+                  }}
+               end
+             )
+
+    assert manifest.kind == :artifact
+    assert manifest.artifact_type == "application/vnd.example.sbom"
+    assert [decoded_blob] = manifest.blobs
+    assert decoded_blob.digest == blob["digest"]
+    assert manifest.subject.digest == subject["digest"]
+  end
+
+  test "preserves OCI subject relationships on image manifests" do
+    config = descriptor_for("config", @oci_config)
+    subject = descriptor_for("subject", @oci_manifest)
+
+    body =
+      JSON.encode!(%{
+        "schemaVersion" => 2,
+        "mediaType" => @oci_manifest,
+        "artifactType" => "application/vnd.example.attestation",
+        "config" => config,
+        "layers" => [],
+        "subject" => subject
+      })
+
+    {:ok, reference} =
+      Reference.parse("registry.example.com/team/app:attestation")
+
+    assert {:ok, manifest} =
+             Manifest.fetch(
+               reference,
+               transport: fn _request ->
+                 {:ok,
+                  %Response{
+                    status: 200,
+                    headers: %{"content-type" => @oci_manifest},
+                    body: body
+                  }}
+               end
+             )
+
+    assert manifest.kind == :image
+    assert manifest.artifact_type == "application/vnd.example.attestation"
+    assert manifest.subject.digest == subject["digest"]
   end
 end

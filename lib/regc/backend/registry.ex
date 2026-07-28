@@ -1664,7 +1664,8 @@ defmodule Regc.Backend.Registry do
          seen,
          budget
        ) do
-    descriptors = Enum.filter(index.manifests, &MediaType.supported_manifest?(&1.media_type))
+    descriptors =
+      Enum.filter(index.manifests, &MediaType.image_graph_manifest?(&1.media_type))
 
     case Platform.select(descriptors, platform, reference, platform_match) do
       {:ok, descriptor} ->

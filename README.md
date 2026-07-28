@@ -5,7 +5,8 @@ It provides reusable clients, manifest and blob reads and writes, registry
 listings, authentication, and streamed transfers. Its image helpers can check
 whether a tag points to valid manifest content without pulling image layers,
 resolve an exact or best-compatible platform, and retrieve a verified image
-configuration.
+configuration. Backend-independent copy helpers transfer complete image and
+artifact graphs between registries and local OCI image layouts.
 
 ## Installation
 
@@ -207,6 +208,90 @@ are isolated.
 `Regc.Tag.delete/3` deletes only the selected tag. It tries the native tag
 delete operation first and, by default, uses a temporary replacement manifest
 when compatibility fallback is needed.
+
+## Images, artifacts, and OCI layouts
+
+`Regc.Image.copy/4` recursively verifies and copies indexes, manifests,
+configs, layers, and OCI artifact payloads. Blob existence checks,
+cross-repository mounts, digest deduplication, bounded concurrency, progress
+events, and cooperative cancellation avoid unnecessary or unsafe transfers:
+
+```elixir
+:ok =
+  Regc.Image.copy(
+    client,
+    "registry.example.com/team/source:release",
+    "registry.example.com/team/target:release",
+    platforms: ["linux/amd64", "linux/arm64"],
+    include_referrers: true,
+    include_digest_tags: true,
+    concurrency: 4,
+    progress: fn event -> send(progress_process, event) end,
+    cancel: fn -> Process.get(:cancel_copy, false) end
+  )
+```
+
+Platform filters recursively prune indexes and produce a new consistent root
+index. Unfiltered manifests retain their exact source bytes. Referrers whose
+subject digest changed because of filtering are not copied, since they would
+no longer describe the target content.
+
+Use `Regc.Image.retag/4` for a manifest-only tag in one repository. It does not
+transfer layers or child manifests.
+
+The `ocidir://` backend stores standard OCI image layouts with content under
+`blobs/<algorithm>/<digest>` and root descriptors in `index.json`. Copy works
+in every registry/layout direction. Filesystem-oriented wrappers accept a
+plain directory path:
+
+```elixir
+:ok =
+  Regc.Image.export(
+    client,
+    "registry.example.com/team/app:release",
+    "/var/lib/images/app",
+    layout_tag: "release"
+  )
+
+:ok =
+  Regc.Image.import(
+    client,
+    "/var/lib/images/app",
+    "registry.example.com/team/restored:release",
+    layout_tag: "release"
+  )
+```
+
+OCI artifact manifests retain their `subject`, `artifactType`, annotations,
+and arbitrary payload descriptors:
+
+```elixir
+{:ok, artifact_metadata} =
+  Regc.Artifact.push(
+    client,
+    "registry.example.com/team/app:sbom",
+    [
+      {"application/spdx+json", {:stream, sbom_chunks}}
+    ],
+    artifact_type: "application/vnd.example.sbom",
+    subject: "registry.example.com/team/app:release"
+  )
+
+{:ok, artifact} =
+  Regc.Artifact.pull(
+    client,
+    "registry.example.com/team/app@#{artifact_metadata.digest}"
+  )
+
+Enum.each(artifact.blobs, fn content ->
+  Enum.each(content.reader, &consume_chunk/1)
+end)
+
+Regc.Artifact.close(artifact)
+```
+
+Artifact pulls expose incrementally verified blob readers. Consume each reader
+to EOF or call `Regc.Artifact.close/1`.
 
 ## Check a tag
 
@@ -469,17 +554,21 @@ Supported:
   monolithic uploads, and resumable chunked upload sessions;
 - native and compatibility-fallback tag deletion;
 - paginated tags, repository catalog, and OCI referrers with fallback;
-- OCI image indexes and image manifests;
+- OCI image indexes, image manifests, and artifact manifests;
 - Docker manifest lists and schema-2 image manifests;
 - nested image indexes;
+- deduplicated blob and recursive image graph copy with optional platform,
+  referrer, and digest-tag handling;
+- manifest-only retagging;
+- local OCI image-layout storage and registry/layout import and export;
+- streamed OCI artifact push, pull, and copy with subject relationships;
 - SHA-256, SHA-384, and SHA-512 content verification; and
 - verified image-config retrieval, including inline config data.
 
 Not currently supported:
 
-- image graph copying and retagging;
-- local OCI image-layout storage; or
-- artifact copy and mutation APIs.
+- Docker schema-1 manifests and Docker archive import/export; or
+- image mutation APIs.
 
 ## Development
 
