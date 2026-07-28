@@ -23,6 +23,25 @@ defmodule Regc.Oci.Registry.RequestBuilder do
     request(reference, "blobs/#{digest}", max_bytes, descriptor.media_type, method)
   end
 
+  @doc false
+  @spec listing(Reference.t(), String.t(), non_neg_integer(), keyword()) :: Request.t()
+  def listing(%Reference{} = reference, endpoint, max_bytes, opts \\ []) do
+    query = Keyword.get(opts, :query, [])
+    accept = Keyword.get(opts, :accept, "application/json")
+
+    url =
+      "#{reference.scheme}://#{registry_host(reference)}#{endpoint}" <>
+        if(query == [], do: "", else: "?" <> URI.encode_query(query))
+
+    get_url(url, max_bytes, accept)
+  end
+
+  @doc false
+  @spec page(String.t(), non_neg_integer(), String.t()) :: Request.t()
+  def page(url, max_bytes, accept \\ "application/json") do
+    get_url(url, max_bytes, accept)
+  end
+
   defp request(reference, endpoint, max_bytes, accept, method) do
     %Request{
       method: method,
@@ -52,5 +71,19 @@ defmodule Regc.Oci.Registry.RequestBuilder do
     reference.repository
     |> String.split("/")
     |> Enum.map_join("/", &URI.encode_www_form/1)
+  end
+
+  defp get_url(url, max_bytes, accept) do
+    %Request{
+      method: :get,
+      url: url,
+      max_body_bytes: max_bytes,
+      response_mode: {:buffer, max_bytes},
+      headers: [
+        {"accept", accept},
+        {"accept-encoding", "identity"},
+        {"user-agent", Regc.Oci.Transport.user_agent()}
+      ]
+    }
   end
 end

@@ -3,7 +3,7 @@ defmodule Regc.Backend.Registry do
 
   @behaviour Regc.Backend
 
-  alias Regc.{Client, Error}
+  alias Regc.{Client, Error, Page}
   alias Regc.Blob.Metadata, as: BlobMetadata
   alias Regc.Blob.Reader, as: BlobReader
   alias Regc.Manifest.Metadata, as: ManifestMetadata
@@ -11,10 +11,14 @@ defmodule Regc.Backend.Registry do
   alias Regc.Oci.Registry.{Authority, Fetch, RequestBuilder, Retry}
   alias Regc.Oci.Transport.{Failure, Reader, Request, Response}
   alias Regc.Oci.Transport.Http.Syntax
-  alias Regc.Registry.{Metadata, Ping}
+  alias Regc.Registry.{Metadata, Pagination, Ping}
 
   @manifest_head_options [:require_digest, :fallback, :platform_match]
   @blob_options [:fallback, :max_inline_bytes]
+  @listing_options [:all, :page_size, :last, :max_pages, :max_page_bytes]
+  @referrer_options [:artifact_type, :fallback] ++ @listing_options
+  @default_max_pages 1_000
+  @oci_index "application/vnd.oci.image.index.v1+json"
   @ping_max_bytes 64 * 1024
 
   @impl Regc.Backend
@@ -140,16 +144,608 @@ defmodule Regc.Backend.Registry do
   def blob_delete(_client, _repository, _descriptor, _opts), do: unsupported(:blob_delete)
 
   @impl Regc.Backend
-  def tag_list(_client, _repository, _opts), do: unsupported(:tag_list)
+  def tag_list(%Client{} = client, repository, opts) when is_list(opts) do
+    {listing_opts, transport_opts} = Keyword.split(opts, @listing_options)
+
+    with {:ok, config} <- listing_config(listing_opts),
+         {:ok, options} <- client_options(client, transport_opts),
+         config <- effective_listing_config(config, options),
+         {:ok, reference} <- normalize_repository(repository, options),
+         request <-
+           RequestBuilder.listing(
+             reference,
+             "/v2/#{RequestBuilder.repository_path(reference)}/tags/list",
+             config.max_page_bytes,
+             query: listing_query(config)
+           ),
+         context <-
+           page_context(
+             reference,
+             transport_opts,
+             :tags,
+             :tag_list,
+             :tags,
+             config
+           ),
+         {:ok, page} <- fetch_page(request, options, context, MapSet.new(), 1) do
+      finish_listing(client, page, config)
+    end
+  end
 
   @impl Regc.Backend
   def tag_delete(_client, _reference, _opts), do: unsupported(:tag_delete)
 
   @impl Regc.Backend
-  def repository_list(_client, _opts), do: unsupported(:repository_list)
+  def repository_list(%Client{} = client, opts) when is_list(opts) do
+    {host, opts} = Keyword.pop(opts, :host)
+    {listing_opts, transport_opts} = Keyword.split(opts, @listing_options)
+
+    with {:ok, config} <- listing_config(listing_opts),
+         {:ok, options} <- client_options(client, transport_opts),
+         config <- effective_listing_config(config, options),
+         {:ok, reference} <- catalog_reference(host, options),
+         request <-
+           RequestBuilder.listing(
+             reference,
+             "/v2/_catalog",
+             config.max_page_bytes,
+             query: listing_query(config)
+           ),
+         context <-
+           page_context(
+             reference,
+             transport_opts,
+             :catalog,
+             :repository_list,
+             :repositories,
+             config
+           ),
+         {:ok, page} <- fetch_page(request, options, context, MapSet.new(), 1) do
+      finish_listing(client, page, config)
+    end
+  end
 
   @impl Regc.Backend
-  def referrer_list(_client, _reference, _opts), do: unsupported(:referrer_list)
+  def referrer_list(%Client{} = client, reference, opts) when is_list(opts) do
+    {referrer_opts, transport_opts} = Keyword.split(opts, @referrer_options)
+
+    with {:ok, config} <- referrer_config(referrer_opts),
+         {:ok, options} <- client_options(client, transport_opts),
+         config <- effective_listing_config(config, options),
+         {:ok, reference} <- normalize_reference(reference, options),
+         {:ok, reference} <- resolve_referrer_digest(client, reference, options),
+         request <- referrer_request(reference, config),
+         context <-
+           page_context(
+             reference,
+             transport_opts,
+             :referrers,
+             :referrer_list,
+             :referrers,
+             config
+           ) do
+      fallback_statuses = if config.fallback, do: [404, 405], else: []
+
+      case fetch_page(
+             request,
+             options,
+             context,
+             MapSet.new(),
+             1,
+             fallback_statuses
+           ) do
+        {:ok, page} ->
+          finish_listing(client, page, config)
+
+        {:fallback, _status} ->
+          with {:ok, page} <-
+                 fallback_referrer_page(reference, options, context, config) do
+            finish_listing(client, page, config)
+          end
+
+        {:error, %Error{}} = error ->
+          error
+      end
+    end
+  end
+
+  @impl Regc.Backend
+  def page_next(
+        %Client{} = client,
+        %Page{
+          backend: __MODULE__,
+          next_url: next_url,
+          context: context,
+          visited: visited
+        }
+      )
+      when is_binary(next_url) and is_map(context) do
+    with :ok <- page_budget(context),
+         {:ok, options} <-
+           client_options(client, Map.fetch!(context, :transport_options)),
+         request <-
+           RequestBuilder.page(
+             next_url,
+             Map.fetch!(context, :max_page_bytes),
+             Map.fetch!(context, :accept)
+           ) do
+      fetch_page(
+        request,
+        options,
+        context,
+        visited,
+        Map.fetch!(context, :pages_fetched) + 1
+      )
+    end
+  end
+
+  def page_next(%Client{}, %Page{backend: __MODULE__, next_url: nil}), do: :done
+
+  def page_next(%Client{}, %Page{}) do
+    Error.result(
+      :pagination,
+      :invalid_page,
+      "page does not belong to the registry backend"
+    )
+  end
+
+  defp listing_config(opts) do
+    page_size = Keyword.get(opts, :page_size)
+    last = Keyword.get(opts, :last)
+    max_pages = Keyword.get(opts, :max_pages, @default_max_pages)
+    max_page_bytes = Keyword.get(opts, :max_page_bytes)
+    all = Keyword.get(opts, :all, not Keyword.has_key?(opts, :page_size))
+
+    with :ok <- validate_boolean_option(:all, all),
+         :ok <- validate_optional_positive_option(:page_size, page_size),
+         :ok <- validate_optional_string_option(:last, last),
+         :ok <- validate_positive_option(:max_pages, max_pages),
+         :ok <- validate_optional_positive_option(:max_page_bytes, max_page_bytes) do
+      {:ok,
+       %{
+         all: all,
+         page_size: page_size,
+         last: last,
+         max_pages: max_pages,
+         max_page_bytes: max_page_bytes,
+         artifact_type: nil,
+         fallback: true
+       }}
+    end
+  end
+
+  defp referrer_config(opts) do
+    artifact_type = Keyword.get(opts, :artifact_type)
+    fallback = Keyword.get(opts, :fallback, true)
+
+    with {:ok, config} <-
+           opts
+           |> Keyword.drop([:artifact_type, :fallback])
+           |> listing_config(),
+         :ok <- validate_artifact_type(artifact_type),
+         :ok <- validate_boolean_option(:fallback, fallback) do
+      {:ok, %{config | artifact_type: artifact_type, fallback: fallback}}
+    end
+  end
+
+  defp effective_listing_config(config, options) do
+    %{config | max_page_bytes: config.max_page_bytes || options.max_manifest_bytes}
+  end
+
+  defp validate_boolean_option(_name, value) when is_boolean(value), do: :ok
+
+  defp validate_boolean_option(name, _value),
+    do: listing_option_error(name, "#{name} must be a boolean")
+
+  defp validate_positive_option(_name, value) when is_integer(value) and value > 0, do: :ok
+
+  defp validate_positive_option(name, _value),
+    do: listing_option_error(name, "#{name} must be a positive integer")
+
+  defp validate_optional_positive_option(_name, nil), do: :ok
+
+  defp validate_optional_positive_option(name, value),
+    do: validate_positive_option(name, value)
+
+  defp validate_optional_string_option(_name, nil), do: :ok
+
+  defp validate_optional_string_option(_name, value)
+       when is_binary(value) and value != "",
+       do: :ok
+
+  defp validate_optional_string_option(name, _value),
+    do: listing_option_error(name, "#{name} must be a non-empty string")
+
+  defp validate_artifact_type(nil), do: :ok
+
+  defp validate_artifact_type(artifact_type) do
+    if Descriptor.media_type_valid?(artifact_type),
+      do: :ok,
+      else: listing_option_error(:artifact_type, "artifact_type must be a valid media type")
+  end
+
+  defp listing_option_error(option, message) do
+    Error.result(:pagination, :invalid_option, message, cause: {:invalid_option, option})
+  end
+
+  defp listing_query(config) do
+    []
+    |> maybe_query(:n, config.page_size)
+    |> maybe_query(:last, config.last)
+  end
+
+  defp referrer_query(config) do
+    config
+    |> listing_query()
+    |> maybe_query(:artifactType, config.artifact_type)
+  end
+
+  defp maybe_query(query, _name, nil), do: query
+  defp maybe_query(query, name, value), do: query ++ [{name, value}]
+
+  defp referrer_request(reference, config) do
+    digest = URI.encode_www_form(reference.digest)
+
+    RequestBuilder.listing(
+      reference,
+      "/v2/#{RequestBuilder.repository_path(reference)}/referrers/#{digest}",
+      config.max_page_bytes,
+      query: referrer_query(config),
+      accept: @oci_index
+    )
+  end
+
+  defp page_context(reference, transport_opts, subject, operation, parser, config) do
+    %{
+      reference: reference,
+      transport_options: transport_opts,
+      subject: subject,
+      operation: operation,
+      parser: parser,
+      artifact_type: config.artifact_type,
+      accept: if(parser == :referrers, do: @oci_index, else: "application/json"),
+      max_page_bytes: config.max_page_bytes,
+      max_pages: config.max_pages,
+      pages_fetched: 0
+    }
+  end
+
+  defp fetch_page(
+         request,
+         options,
+         context,
+         visited,
+         page_number,
+         fallback_statuses \\ []
+       ) do
+    reference = Map.fetch!(context, :reference)
+    subject = Map.fetch!(context, :subject)
+    operation = Map.fetch!(context, :operation)
+
+    case Fetch.request_raw(request, options, reference, subject) do
+      {:ok, %Response{} = response} ->
+        result =
+          cond do
+            response.status in fallback_statuses ->
+              {:fallback, response.status}
+
+            response.status == 200 ->
+              with {:ok, canonical} <- Pagination.canonical_url(request.url),
+                   visited = MapSet.put(visited, canonical),
+                   {:ok, items} <-
+                     parse_page(Map.fetch!(context, :parser), response, context),
+                   {:ok, next_url} <-
+                     Pagination.next_url(response.headers, request.url, visited) do
+                {:ok,
+                 %Page{
+                   items: items,
+                   backend: __MODULE__,
+                   operation: operation,
+                   request_url: request.url,
+                   next_url: next_url,
+                   context: %{context | pages_fetched: page_number},
+                   metadata: Metadata.from_headers(response.headers),
+                   visited: visited
+                 }}
+              end
+
+            true ->
+              status_error(
+                operation,
+                request,
+                response,
+                reference,
+                reference.digest
+              )
+          end
+
+        close_response(response)
+        result
+
+      {:error, %Regc.Oci.Error{} = error} ->
+        {:error,
+         Error.from_oci(error,
+           operation: operation,
+           method: request.method,
+           url: request.url
+         )}
+    end
+  end
+
+  defp parse_page(:tags, %Response{body: body}, context) do
+    with {:ok, document} <- decode_listing_json(body, context),
+         true <- is_binary(document["name"]),
+         {:ok, tags} <- string_list(document["tags"], true) do
+      {:ok, tags}
+    else
+      {:error, %Error{}} = error -> error
+      _invalid -> invalid_listing_response(context, "registry returned an invalid tag list")
+    end
+  end
+
+  defp parse_page(:repositories, %Response{body: body}, context) do
+    with {:ok, document} <- decode_listing_json(body, context),
+         {:ok, repositories} <- string_list(document["repositories"], false) do
+      {:ok, repositories}
+    else
+      {:error, %Error{}} = error -> error
+      _invalid -> invalid_listing_response(context, "registry returned an invalid catalog")
+    end
+  end
+
+  defp parse_page(:referrers, %Response{body: body, headers: headers}, context) do
+    with true <- content_type(headers) == @oci_index,
+         {:ok, document} <- decode_listing_json(body, context),
+         true <- document["schemaVersion"] == 2,
+         true <- document["mediaType"] == @oci_index,
+         manifests when is_list(manifests) <- document["manifests"],
+         {:ok, descriptors} <- decode_referrer_descriptors(manifests, context) do
+      {:ok, filter_artifact_type(descriptors, context.artifact_type)}
+    else
+      {:error, %Error{}} = error ->
+        error
+
+      _invalid ->
+        invalid_listing_response(context, "registry returned an invalid referrers index")
+    end
+  end
+
+  defp decode_listing_json(body, context) when is_binary(body) do
+    case JSON.decode(body) do
+      {:ok, document} when is_map(document) ->
+        {:ok, document}
+
+      {:ok, _document} ->
+        invalid_listing_response(context, "registry returned an invalid listing document")
+
+      {:error, cause} ->
+        invalid_listing_response(
+          context,
+          "registry returned malformed listing JSON",
+          cause
+        )
+    end
+  end
+
+  defp decode_listing_json(_body, context),
+    do: invalid_listing_response(context, "registry returned an invalid listing body")
+
+  defp string_list(nil, true), do: {:ok, []}
+
+  defp string_list(values, _nullable) when is_list(values) do
+    if Enum.all?(values, &(is_binary(&1) and &1 != "")),
+      do: {:ok, values},
+      else: :error
+  end
+
+  defp string_list(_values, _nullable), do: :error
+
+  defp decode_referrer_descriptors(manifests, context) do
+    Enum.reduce_while(manifests, {:ok, []}, fn manifest, {:ok, descriptors} ->
+      case Descriptor.from_map(manifest, max_data_bytes: context.max_page_bytes) do
+        {:ok, descriptor} ->
+          {:cont, {:ok, descriptors ++ [descriptor]}}
+
+        {:error, reason} ->
+          {:halt,
+           invalid_listing_response(
+             context,
+             "registry returned an invalid referrer descriptor",
+             reason
+           )}
+      end
+    end)
+  end
+
+  defp filter_artifact_type(descriptors, nil), do: descriptors
+
+  defp filter_artifact_type(descriptors, artifact_type) do
+    Enum.filter(descriptors, &(&1.artifact_type == artifact_type))
+  end
+
+  defp invalid_listing_response(context, message, cause \\ nil) do
+    Error.result(Map.fetch!(context, :operation), :invalid_response, message,
+      operation: Map.fetch!(context, :operation),
+      reference: Map.fetch!(context, :reference),
+      cause: cause
+    )
+  end
+
+  defp finish_listing(_client, %Page{} = page, %{all: false}), do: {:ok, page}
+
+  defp finish_listing(client, %Page{} = page, %{all: true}) do
+    collect_pages(client, page, [page.items])
+  end
+
+  defp collect_pages(client, page, item_pages) do
+    case Page.next(client, page) do
+      :done ->
+        {:ok, item_pages |> Enum.reverse() |> List.flatten()}
+
+      {:ok, next_page} ->
+        collect_pages(client, next_page, [next_page.items | item_pages])
+
+      {:error, %Error{}} = error ->
+        error
+    end
+  end
+
+  defp page_budget(context) do
+    if Map.fetch!(context, :pages_fetched) < Map.fetch!(context, :max_pages) do
+      :ok
+    else
+      Error.result(
+        :pagination,
+        :pagination_limit,
+        "registry pagination exceeded max_pages",
+        operation: Map.fetch!(context, :operation),
+        reference: Map.fetch!(context, :reference),
+        details: %{max_pages: Map.fetch!(context, :max_pages)}
+      )
+    end
+  end
+
+  defp resolve_referrer_digest(_client, %Reference{digest: digest} = reference, _options)
+       when is_binary(digest),
+       do: {:ok, Reference.pin(reference, digest)}
+
+  defp resolve_referrer_digest(client, %Reference{tag: tag} = reference, options)
+       when is_binary(tag) do
+    with {:ok, %ManifestMetadata{digest: digest}} <-
+           head_one(client, reference, options, true, true, nil),
+         true <- is_binary(digest) do
+      {:ok, Reference.pin(reference, digest)}
+    else
+      {:error, %Error{}} = error ->
+        error
+
+      false ->
+        Error.result(
+          :referrer_list,
+          :digest_missing,
+          "subject manifest digest is unavailable",
+          operation: :referrer_list,
+          reference: reference
+        )
+    end
+  end
+
+  defp resolve_referrer_digest(_client, reference, _options) do
+    Error.result(
+      :referrer_list,
+      :invalid_reference,
+      "referrer subject must include a tag or digest",
+      operation: :referrer_list,
+      reference: reference
+    )
+  end
+
+  defp fallback_referrer_page(reference, options, context, config) do
+    with {:ok, fallback_reference} <- fallback_referrer_reference(reference) do
+      options = %{options | max_manifest_bytes: config.max_page_bytes}
+
+      request =
+        RequestBuilder.manifest(
+          fallback_reference,
+          config.max_page_bytes,
+          :get
+        )
+
+      case get_manifest(fallback_reference, options, nil) do
+        {:ok, %Manifest{kind: :index, descriptor: %{media_type: @oci_index}} = manifest} ->
+          descriptors =
+            filter_artifact_type(manifest.manifests, config.artifact_type)
+
+          fallback_page(
+            request.url,
+            descriptors,
+            context,
+            Metadata.from_headers(manifest.headers)
+          )
+
+        {:ok, %Manifest{} = manifest} ->
+          fallback_page(
+            request.url,
+            [],
+            context,
+            Metadata.from_headers(manifest.headers)
+          )
+
+        {:error, %Error{code: :manifest_not_found}} ->
+          fallback_page(request.url, [], context, Metadata.from_headers(%{}))
+
+        {:error, %Error{}} = error ->
+          error
+      end
+    end
+  end
+
+  defp fallback_referrer_reference(%Reference{digest: digest} = reference) do
+    case Digest.parse(digest) do
+      {:ok, algorithm, encoded} ->
+        tag = "#{algorithm}-#{String.slice(encoded, 0, 64)}"
+        {:ok, %{reference | digest: nil, tag: tag}}
+
+      {:error, reason} ->
+        Error.result(
+          :referrer_list,
+          :invalid_reference,
+          "subject digest is invalid",
+          operation: :referrer_list,
+          reference: reference,
+          cause: reason
+        )
+    end
+  end
+
+  defp fallback_page(request_url, items, context, metadata) do
+    with {:ok, canonical} <- Pagination.canonical_url(request_url) do
+      {:ok,
+       %Page{
+         items: items,
+         backend: __MODULE__,
+         operation: :referrer_list,
+         request_url: request_url,
+         next_url: nil,
+         context: %{context | pages_fetched: 1},
+         metadata: metadata,
+         visited: MapSet.new([canonical])
+       }}
+    end
+  end
+
+  defp catalog_reference(host, options) when is_binary(host) do
+    case ping_url(host, options) do
+      {:ok, url, authority} ->
+        uri = URI.parse(url)
+
+        {:ok,
+         %Reference{
+           scheme: uri.scheme,
+           registry: authority,
+           repository: "",
+           original: host
+         }}
+
+      {:error, %Error{} = error} ->
+        {:error,
+         %{
+           error
+           | stage: :repository_list,
+             operation: :repository_list
+         }}
+    end
+  end
+
+  defp catalog_reference(host, _options) do
+    Error.result(
+      :repository_list,
+      :invalid_reference,
+      "registry host must be a string",
+      operation: :repository_list,
+      reference: host
+    )
+  end
 
   defp inline_blob(repository, descriptor, data, max_inline_bytes) do
     case Content.decode_inline_source(data, descriptor, max_inline_bytes) do
@@ -929,8 +1525,20 @@ defmodule Regc.Backend.Registry do
         404 when operation in [:blob_get, :blob_head] ->
           {:blob_not_found, "blob was not found", false}
 
+        404 when operation == :tag_list ->
+          {:repository_not_found, "repository was not found", false}
+
+        404 when operation == :repository_list ->
+          {:catalog_unsupported, "registry catalog is unavailable", false}
+
+        404 when operation == :referrer_list ->
+          {:referrers_unsupported, "registry referrers API is unavailable", false}
+
         404 ->
           {:manifest_not_found, "manifest was not found", false}
+
+        405 when operation in [:tag_list, :repository_list, :referrer_list] ->
+          {:unsupported_api, "registry does not support this listing operation", false}
 
         429 ->
           {:rate_limited, "registry rate limit was exceeded", true}
@@ -955,40 +1563,77 @@ defmodule Regc.Backend.Registry do
   end
 
   defp ping_url(host, options) do
-    uri =
+    input =
       if String.match?(host, ~r/\Ahttps?:\/\//i),
-        do: URI.parse(host),
-        else: URI.parse("https://" <> host)
+        do: host,
+        else: "https://" <> host
 
-    authority =
-      if is_integer(uri.port) and uri.port not in [80, 443],
-        do: "#{uri.host}:#{uri.port}",
-        else: uri.host
+    with {:ok, raw_authority} <- extract_authority(input),
+         {:ok, uri} <- URI.new(input),
+         true <- uri.scheme in ["http", "https"] and is_binary(uri.host),
+         true <-
+           uri.path in [nil, "", "/"] and is_nil(uri.query) and
+             is_nil(uri.fragment) and is_nil(uri.userinfo),
+         {:ok, parsed_authority} <- Authority.parse(raw_authority),
+         authority <- normalized_authority(parsed_authority, uri.scheme),
+         :ok <- validate_plain_http(uri.scheme, authority, options, host) do
+      normalized = %{
+        uri
+        | host: String.downcase(uri.host),
+          path: "/v2/",
+          query: nil,
+          fragment: nil
+      }
 
-    cond do
-      uri.scheme not in ["http", "https"] or not is_binary(uri.host) ->
+      {:ok, URI.to_string(normalized), authority}
+    else
+      {:error, %Error{}} = error ->
+        error
+
+      _invalid ->
         Error.result(:ping, :invalid_reference, "registry host is invalid", reference: host)
+    end
+  rescue
+    _cause ->
+      Error.result(:ping, :invalid_reference, "registry host is invalid", reference: host)
+  end
 
-      uri.path not in [nil, "", "/"] or not is_nil(uri.query) or not is_nil(uri.userinfo) ->
-        Error.result(:ping, :invalid_reference, "registry host is invalid", reference: host)
-
-      Authority.validate(authority) != :ok ->
-        Error.result(:ping, :invalid_reference, "registry host is invalid", reference: host)
-
-      uri.scheme == "http" and not options.allow_insecure and
-          not Regc.Oci.Registry.Host.local?(authority) ->
-        Error.result(
-          :ping,
-          :invalid_reference,
-          "plain HTTP requires allow_insecure: true",
-          reference: host
-        )
-
-      true ->
-        normalized = %{uri | path: "/v2/", query: nil, fragment: nil}
-        {:ok, URI.to_string(normalized), authority}
+  defp extract_authority(input) do
+    case Regex.run(~r/\Ahttps?:\/\/([^\/?#]+)(?:[\/?#].*)?\z/i, input) do
+      [_, authority] -> {:ok, authority}
+      _invalid -> {:error, :invalid_authority}
     end
   end
+
+  defp normalized_authority(%{host: host, port: port, kind: kind}, scheme) do
+    host =
+      case kind do
+        :ipv6 -> "[#{String.downcase(host)}]"
+        :hostname -> String.downcase(host)
+      end
+
+    if port in [nil, default_port_string(scheme)],
+      do: host,
+      else: "#{host}:#{port}"
+  end
+
+  defp default_port_string("https"), do: "443"
+  defp default_port_string("http"), do: "80"
+
+  defp validate_plain_http("http", authority, options, host) do
+    if options.allow_insecure or Regc.Oci.Registry.Host.local?(authority) do
+      :ok
+    else
+      Error.result(
+        :ping,
+        :invalid_reference,
+        "plain HTTP requires allow_insecure: true",
+        reference: host
+      )
+    end
+  end
+
+  defp validate_plain_http("https", _authority, _options, _host), do: :ok
 
   defp ping_request(url) do
     %Request{

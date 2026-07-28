@@ -28,4 +28,5 @@ defmodule Regc.Backend do
   @callback tag_delete(Regc.Client.t(), term(), keyword()) :: result(term())
   @callback repository_list(Regc.Client.t(), keyword()) :: result(term())
   @callback referrer_list(Regc.Client.t(), term(), keyword()) :: result(term())
+  @callback page_next(Regc.Client.t(), Regc.Page.t()) :: result(Regc.Page.t()) | :done
 end

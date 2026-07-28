@@ -17,6 +17,61 @@ def deps do
 end
 ```
 
+## Reusable registry client
+
+Create one client and reuse it across concurrent registry operations:
+
+```elixir
+client =
+  Regc.Client.new(
+    timeout: 15_000,
+    max_retries: 2
+  )
+
+{:ok, manifest} =
+  Regc.Manifest.get(client, "registry.example.com/team/app:1.2.3")
+
+{:ok, metadata} =
+  Regc.Manifest.head(
+    client,
+    "registry.example.com/team/app:1.2.3",
+    require_digest: true
+  )
+```
+
+`Regc.Blob.get/4` returns a streaming, incrementally verified
+`Regc.Blob.Reader`. Always consume the reader to EOF or close it explicitly.
+`Regc.Blob.head/4` reads blob metadata without downloading the body when the
+registry supports `HEAD`.
+
+Tag and catalog operations collect all pages by default. Supplying
+`:page_size` returns a lazy page unless `all: true` is also set:
+
+```elixir
+{:ok, tags} = Regc.Tag.list(client, "registry.example.com/team/app")
+
+{:ok, page} =
+  Regc.Tag.list(client, "registry.example.com/team/app", page_size: 100)
+
+{:ok, next_page} = Regc.Page.next(client, page)
+
+{:ok, repositories} =
+  Regc.Repository.list(client, "registry.example.com")
+```
+
+Pagination follows only validated same-origin `Link` targets and rejects
+loops. `:max_pages` and `:max_page_bytes` bound automatic traversal.
+
+Referrers can be filtered by OCI artifact type. If the registry does not
+support the Referrers API, Regc uses the OCI digest-tag fallback convention:
+
+```elixir
+{:ok, descriptors} =
+  Regc.Referrer.list(client, subject_reference,
+    artifact_type: "application/vnd.example.sbom"
+  )
+```
+
 ## Check a tag
 
 Platform selection is optional. This makes the default safe for checking a
@@ -141,9 +196,11 @@ If only the creation timestamp is needed:
 
 ## Errors
 
-All public functions return `{:ok, result}` or
-`{:error, %Regc.Oci.Error{}}`. Errors include the failing stage, a stable code, a
-human-readable message, and whether retrying may succeed:
+Public functions return `{:ok, result}` or a structured error tuple. The
+general registry primitives return `%Regc.Error{}`; the original image
+inspection convenience functions retain `%Regc.Oci.Error{}`. Both include the
+failing stage, a stable code, a human-readable message, and whether retrying
+may succeed:
 
 ```elixir
 case Regc.check_image(reference) do
@@ -206,6 +263,9 @@ connection.
 | `:max_index_depth` | `8` | Limit nested index traversal during platform resolution |
 | `:max_index_manifests` | `64` | Limit child manifests fetched while resolving nested indexes |
 | `:max_redirects` | `5` | Limit HTTP redirects followed for one metadata request |
+| `:max_retries` | `2` | Retry replay-safe requests after transient failures |
+| `:retry_backoff` | 100 ms | Set the initial exponential retry delay |
+| `:retry_max_delay` | 5 seconds | Cap retry and `Retry-After` delays |
 | `:connect_timeout` | 5 seconds | Limit connection establishment time |
 | `:timeout` | 15 seconds | Limit total HTTP response time, including redirects |
 | `:allow_insecure` | `false` | Permit explicit plain HTTP for a non-local registry |

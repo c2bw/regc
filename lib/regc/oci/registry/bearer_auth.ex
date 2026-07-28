@@ -63,7 +63,7 @@ defmodule Regc.Oci.Registry.BearerAuth do
     with {:ok, uri, resolved_addresses} <-
            RealmPolicy.validate(challenge.realm, response, request, options) do
       query =
-        %{"scope" => "repository:#{reference.repository}:pull"}
+        %{"scope" => scope(reference, subject)}
         |> maybe_put("service", challenge.service)
         |> URI.encode_query()
 
@@ -103,6 +103,9 @@ defmodule Regc.Oci.Registry.BearerAuth do
   defp append_query(nil, query), do: query
   defp append_query("", query), do: query
   defp append_query(existing, query), do: "#{existing}&#{query}"
+
+  defp scope(_reference, %Subject{kind: :catalog}), do: "registry:catalog:*"
+  defp scope(reference, _subject), do: "repository:#{reference.repository}:pull"
 
   defp decode_token(%Response{status: 200, body: body}, reference, subject)
        when byte_size(body) > @max_token_bytes do

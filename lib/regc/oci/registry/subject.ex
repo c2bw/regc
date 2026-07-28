@@ -25,9 +25,15 @@ defmodule Regc.Oci.Registry.Subject do
     :request_failed_message
   ]
 
-  @type input :: :manifest | {:config, String.t()} | {:blob, String.t()}
+  @type input ::
+          :manifest
+          | :tags
+          | :catalog
+          | :referrers
+          | {:config, String.t()}
+          | {:blob, String.t()}
   @type t :: %__MODULE__{
-          kind: :manifest | :config | :blob,
+          kind: :manifest | :config | :blob | :tags | :catalog | :referrers,
           digest: String.t() | nil,
           fetch_stage: atom(),
           verify_stage: atom(),
@@ -80,6 +86,10 @@ defmodule Regc.Oci.Registry.Subject do
     }
   end
 
+  def new(:tags), do: listing(:tags, "tag list")
+  def new(:catalog), do: listing(:catalog, "repository catalog")
+  def new(:referrers), do: listing(:referrers, "referrer list")
+
   @spec fetch_error(t(), atom(), String.t(), Reference.t(), keyword()) ::
           {:error, Error.t()}
   def fetch_error(%__MODULE__{} = subject, code, message, reference, opts \\ []) do
@@ -99,5 +109,18 @@ defmodule Regc.Oci.Registry.Subject do
       |> Keyword.put(:digest, subject.digest)
 
     Error.result(stage, code, message, opts)
+  end
+
+  defp listing(kind, name) do
+    %__MODULE__{
+      kind: kind,
+      fetch_stage: kind,
+      verify_stage: kind,
+      too_large_code: :response_too_large,
+      invalid_content_code: :invalid_response,
+      limit_option: :max_manifest_bytes,
+      name: name,
+      request_failed_message: "#{name} request failed"
+    }
   end
 end
