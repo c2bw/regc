@@ -2,7 +2,7 @@ defmodule Regc.OCILayout.Store do
   @moduledoc false
 
   alias Regc.Error
-  alias Regc.Oci.Digest
+  alias Regc.Oci.{Descriptor, Digest}
 
   @layout_version "1.0.0"
   @index_media_type "application/vnd.oci.image.index.v1+json"
@@ -10,20 +10,34 @@ defmodule Regc.OCILayout.Store do
 
   @spec ensure(Path.t()) :: :ok | {:error, Error.t()}
   def ensure(root) when is_binary(root) do
+    result =
+      if File.exists?(index_path(root)) do
+        ensure_layout(root)
+      else
+        with_index_lock(root, fn -> ensure_layout(root) end)
+      end
+
+    with {:ok, _index} <- result, do: :ok
+  end
+
+  defp ensure_layout(root) do
     with :ok <- mkdir(root),
          :ok <- mkdir(Path.join(root, "blobs")),
-         :ok <- ensure_layout_marker(root),
-         :ok <- ensure_index(root) do
-      :ok
+         :ok <- ensure_layout_marker(root) do
+      ensure_index(root)
     end
   end
 
   @spec open(Path.t()) :: :ok | {:error, Error.t()}
   def open(root) when is_binary(root) do
+    with {:ok, _index} <- open_index(root), do: :ok
+  end
+
+  @spec open_index(Path.t()) :: {:ok, map()} | {:error, Error.t()}
+  def open_index(root) do
     with {:ok, marker} <- read_json(layout_path(root), @max_index_bytes, :layout),
-         true <- marker["imageLayoutVersion"] == @layout_version,
-         {:ok, _index} <- read_index(root) do
-      :ok
+         true <- marker["imageLayoutVersion"] == @layout_version do
+      read_index(root)
     else
       false ->
         error(
@@ -49,16 +63,19 @@ defmodule Regc.OCILayout.Store do
   @spec update_index(Path.t(), (map() -> {:ok, map(), term()} | {:error, Error.t()})) ::
           {:ok, term()} | {:error, Error.t()}
   def update_index(root, update) when is_function(update, 1) do
+    with_index_lock(root, fn ->
+      with {:ok, index} <- ensure_layout(root),
+           {:ok, updated, result} <- update.(index),
+           :ok <- write_index(root, updated) do
+        {:ok, result}
+      end
+    end)
+  end
+
+  defp with_index_lock(root, fun) do
     lock = {{__MODULE__, Path.expand(root)}, self()}
 
-    case :global.trans(lock, fn ->
-           with :ok <- ensure(root),
-                {:ok, index} <- read_index(root),
-                {:ok, updated, result} <- update.(index),
-                :ok <- atomic_write(index_path(root), JSON.encode!(updated)) do
-             {:ok, result}
-           end
-         end) do
+    case :global.trans(lock, fun) do
       :aborted ->
         error(
           :index,
@@ -238,34 +255,48 @@ defmodule Regc.OCILayout.Store do
     path = index_path(root)
 
     if File.exists?(path) do
-      case read_index(root) do
-        {:ok, _index} -> :ok
-        {:error, %Error{}} = failure -> failure
-      end
+      read_index(root)
     else
-      atomic_write(
-        path,
-        JSON.encode!(%{
-          "schemaVersion" => 2,
-          "mediaType" => @index_media_type,
-          "manifests" => []
-        })
+      index = %{"schemaVersion" => 2, "mediaType" => @index_media_type, "manifests" => []}
+      with :ok <- write_index(root, index), do: {:ok, index}
+    end
+  end
+
+  defp write_index(root, index) do
+    body = JSON.encode!(index)
+
+    if byte_size(body) <= @max_index_bytes do
+      atomic_write(index_path(root), body)
+    else
+      error(:index, :response_too_large, "OCI layout metadata exceeds its byte limit", root,
+        details: %{actual: byte_size(body), limit: @max_index_bytes}
       )
     end
   end
 
-  defp validate_index(
-         %{
-           "schemaVersion" => 2,
-           "mediaType" => @index_media_type,
-           "manifests" => manifests
-         },
-         _root
-       )
-       when is_list(manifests),
-       do: :ok
+  defp validate_index(%{"schemaVersion" => 2, "manifests" => manifests} = index, root)
+       when is_list(manifests) do
+    if Map.get(index, "mediaType", @index_media_type) == @index_media_type do
+      Enum.reduce_while(manifests, :ok, fn entry, :ok ->
+        case Descriptor.from_map(entry) do
+          {:ok, _descriptor} ->
+            {:cont, :ok}
 
-  defp validate_index(_index, root) do
+          {:error, reason} ->
+            {:halt,
+             error(:index, :invalid_index, "OCI layout index descriptor is invalid", root,
+               cause: reason
+             )}
+        end
+      end)
+    else
+      invalid_index(root)
+    end
+  end
+
+  defp validate_index(_index, root), do: invalid_index(root)
+
+  defp invalid_index(root) do
     error(
       :index,
       :invalid_index,

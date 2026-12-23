@@ -458,6 +458,7 @@ defmodule Regc.Image do
            ) do
       {:ok,
        Map.merge(graph, %{
+         order: Enum.reverse(graph.order),
          root_digest: root.descriptor.digest,
          source_root_digest: root.descriptor.digest,
          source_repository: root.reference
@@ -532,7 +533,7 @@ defmodule Regc.Image do
            %{
              graph
              | nodes: Map.put(graph.nodes, digest, manifest),
-               order: graph.order ++ [digest],
+               order: [digest | graph.order],
                visiting: MapSet.delete(graph.visiting, digest)
            }}
         end
@@ -606,7 +607,7 @@ defmodule Regc.Image do
          %{
            graph
            | nodes: state.nodes,
-             order: state.order,
+             order: Enum.reverse(state.order),
              root_digest: root.descriptor.digest
          }
          |> Map.put(:digest_map, state.digest_map)}
@@ -664,8 +665,7 @@ defmodule Regc.Image do
         {:no_match, state}
 
       {:ok, transformed, state} ->
-        descriptors = Enum.map(transformed, &elem(&1, 0))
-        documents = Enum.map(transformed, &elem(&1, 1))
+        {descriptors, documents} = transformed |> Enum.reverse() |> Enum.unzip()
 
         with {:ok, transformed_manifest} <-
                rebuild_index_manifest(manifest, descriptors, documents) do
@@ -693,22 +693,11 @@ defmodule Regc.Image do
                  state
                ) do
             {:ok, transformed_child, state} ->
-              transformed_descriptor =
-                %{
-                  descriptor
-                  | media_type: transformed_child.descriptor.media_type,
-                    digest: transformed_child.descriptor.digest,
-                    size: transformed_child.descriptor.size
-                }
-
-              transformed_document =
-                document
-                |> Map.put("mediaType", transformed_descriptor.media_type)
-                |> Map.put("digest", transformed_descriptor.digest)
-                |> Map.put("size", transformed_descriptor.size)
+              {transformed_descriptor, transformed_document} =
+                update_child_descriptor(descriptor, document, transformed_child.descriptor)
 
               {:cont,
-               {:ok, transformed ++ [{transformed_descriptor, transformed_document}], state}}
+               {:ok, [{transformed_descriptor, transformed_document} | transformed], state}}
 
             {:no_match, state} ->
               {:cont, {:ok, transformed, state}}
@@ -720,6 +709,30 @@ defmodule Regc.Image do
           {:cont, {:ok, transformed, state}}
         end
     end)
+  end
+
+  defp update_child_descriptor(%{digest: digest} = descriptor, document, %{digest: digest}),
+    do: {descriptor, document}
+
+  defp update_child_descriptor(descriptor, document, child) do
+    # Inline bytes and download URLs refer to the original child.
+    updated = %{
+      descriptor
+      | media_type: child.media_type,
+        digest: child.digest,
+        size: child.size,
+        data: nil,
+        urls: nil
+    }
+
+    document =
+      document
+      |> Map.drop(["data", "urls"])
+      |> Map.put("mediaType", child.media_type)
+      |> Map.put("digest", child.digest)
+      |> Map.put("size", child.size)
+
+    {updated, document}
   end
 
   defp include_index_entry?(
@@ -809,7 +822,7 @@ defmodule Regc.Image do
         order:
           if(already_present?,
             do: state.order,
-            else: state.order ++ [target_digest]
+            else: [target_digest | state.order]
           )
     }
   end

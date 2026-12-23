@@ -1,9 +1,9 @@
 defmodule Regc.MixProject do
   use Mix.Project
 
-  @version "0.0.2"
+  @version "0.0.3"
   @url "https://github.com/c2bw/regc"
-  @description "Verified OCI/Docker registry client library for Elixir"
+  @description "An Elixir client for OCI and Docker registries. Inspect, copy, and modify container images and artifacts across registries and local OCI layouts with digest verification."
 
   def project do
     [

@@ -54,8 +54,8 @@ defmodule Regc.Backend.OCILayout do
     with {:ok, options} <- Client.options(client, common_opts),
          {:ok, reference} <- normalize_reference(reference),
          root = Reference.path(reference),
-         :ok <- Store.open(root),
-         {:ok, descriptor} <- resolve_manifest_descriptor(root, reference, expected),
+         {:ok, index} <- Store.open_index(root),
+         {:ok, descriptor} <- resolve_manifest_descriptor(root, index, reference, expected),
          {:ok, body, _path} <-
            Store.read_blob(root, descriptor.digest, options.max_manifest_bytes),
          {:ok, manifest} <-
@@ -72,8 +72,8 @@ defmodule Regc.Backend.OCILayout do
          {:ok, options} <- Client.options(client, common_opts),
          {:ok, reference} <- normalize_reference(reference),
          root = Reference.path(reference),
-         :ok <- Store.open(root),
-         {:ok, descriptor} <- resolve_manifest_descriptor(root, reference, nil),
+         {:ok, index} <- Store.open_index(root),
+         {:ok, descriptor} <- resolve_manifest_descriptor(root, index, reference, nil),
          {:ok, platform} <- parse_local_platform(options.platform),
          {:ok, descriptor, resolved_reference} <-
            resolve_local_head(
@@ -297,8 +297,7 @@ defmodule Regc.Backend.OCILayout do
     with {:ok, _options} <- Client.options(client, common_opts),
          {:ok, repository} <- normalize_reference(repository),
          root = Reference.path(repository),
-         :ok <- Store.open(root),
-         {:ok, index} <- Store.read_index(root),
+         {:ok, index} <- Store.open_index(root),
          {:ok, config} <- listing_config(listing_opts) do
       tags =
         index["manifests"]
@@ -358,9 +357,8 @@ defmodule Regc.Backend.OCILayout do
          :ok <- validate_artifact_filter(artifact_type),
          {:ok, reference} <- normalize_reference(reference),
          root = Reference.path(reference),
-         :ok <- Store.open(root),
-         {:ok, subject} <- resolve_manifest_descriptor(root, reference, nil),
-         {:ok, index} <- Store.read_index(root),
+         {:ok, index} <- Store.open_index(root),
+         {:ok, subject} <- resolve_manifest_descriptor(root, index, reference, nil),
          {:ok, descriptors} <-
            local_referrers(root, index["manifests"], subject.digest, artifact_type),
          {:ok, config} <- listing_config(referrer_opts) do
@@ -565,7 +563,7 @@ defmodule Regc.Backend.OCILayout do
        ) do
     child_reference = OciReference.pin(reference, descriptor.digest)
 
-    case resolve_manifest_descriptor(root, child_reference, descriptor) do
+    case resolve_manifest_descriptor(root, nil, child_reference, descriptor) do
       {:ok, child_descriptor} ->
         do_resolve_local_head(
           root,
@@ -669,11 +667,11 @@ defmodule Regc.Backend.OCILayout do
 
   defp normalize_reference(reference), do: Reference.parse(reference)
 
-  defp resolve_manifest_descriptor(root, %OciReference{digest: digest}, expected)
+  defp resolve_manifest_descriptor(root, index, %OciReference{digest: digest}, expected)
        when is_binary(digest) do
     with {:ok, stat, _path} <- Store.stat_blob(root, digest),
          :ok <- validate_manifest_descriptor_size(stat.size, expected, digest),
-         {:ok, media_type} <- manifest_media_type(root, digest, expected) do
+         {:ok, media_type} <- manifest_media_type(root, index, digest, expected) do
       {:ok,
        %Descriptor{
          media_type: media_type,
@@ -683,10 +681,9 @@ defmodule Regc.Backend.OCILayout do
     end
   end
 
-  defp resolve_manifest_descriptor(root, %OciReference{tag: tag} = reference, _expected)
+  defp resolve_manifest_descriptor(root, index, %OciReference{tag: tag} = reference, _expected)
        when is_binary(tag) do
-    with {:ok, index} <- Store.read_index(root),
-         entry when is_map(entry) <-
+    with entry when is_map(entry) <-
            Enum.find(index["manifests"], &(entry_tag(&1) == tag)),
          {:ok, descriptor} <- descriptor_from_map(entry, reference),
          {:ok, stat, _path} <- Store.stat_blob(root, descriptor.digest),
@@ -726,12 +723,11 @@ defmodule Regc.Backend.OCILayout do
     )
   end
 
-  defp manifest_media_type(_root, _digest, %Descriptor{media_type: media_type}),
+  defp manifest_media_type(_root, _index, _digest, %Descriptor{media_type: media_type}),
     do: {:ok, media_type}
 
-  defp manifest_media_type(root, digest, _expected) do
-    with {:ok, index} <- Store.read_index(root),
-         nil <- Enum.find(index["manifests"], &(&1["digest"] == digest)),
+  defp manifest_media_type(root, index, digest, _expected) do
+    with nil <- Enum.find(index["manifests"], &(&1["digest"] == digest)),
          {:ok, body, _path} <- Store.read_blob(root, digest, 16 * 1024 * 1024),
          {:ok, document} <- JSON.decode(body),
          media_type when is_binary(media_type) <- document["mediaType"] do

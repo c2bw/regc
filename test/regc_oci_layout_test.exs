@@ -284,6 +284,76 @@ defmodule Regc.OCILayoutTest do
              OCILayout.page_next(client, invalid_page)
   end
 
+  @tag :tmp_dir
+  test "concurrent first writers preserve every tag", %{tmp_dir: root} do
+    client = Client.new()
+
+    index = %{
+      "schemaVersion" => 2,
+      "mediaType" => "application/vnd.oci.image.index.v1+json",
+      "manifests" => []
+    }
+
+    tags = Enum.map(1..6, &"tag-#{&1}")
+
+    tags
+    |> Task.async_stream(fn tag -> Manifest.put(client, Reference.format(root, tag), index) end,
+      max_concurrency: 6,
+      timeout: 15_000
+    )
+    |> Enum.each(fn result -> assert {:ok, {:ok, _}} = result end)
+
+    assert {:ok, ^tags} = Tag.list(client, Reference.format(root, "latest"))
+  end
+
+  @tag :tmp_dir
+  test "oversized tag updates leave the original index readable", %{tmp_dir: root} do
+    client = Client.new()
+
+    index = %{
+      "schemaVersion" => 2,
+      "mediaType" => "application/vnd.oci.image.index.v1+json",
+      "manifests" => []
+    }
+
+    assert {:ok, _} = Manifest.put(client, Reference.format(root, "first"), index)
+    path = Path.join(root, "index.json")
+    doc = path |> File.read!() |> JSON.decode!() |> Map.put("padding", "")
+    limit = 16 * 1024 * 1024
+    padding = String.duplicate("x", limit - byte_size(JSON.encode!(doc)))
+    original = JSON.encode!(%{doc | "padding" => padding})
+    File.write!(path, original)
+
+    second = Reference.format(root, "second")
+
+    assert {:error, %Regc.Error{code: :response_too_large, details: %{limit: ^limit}}} =
+             Manifest.put(client, second, index)
+
+    assert File.read!(path) == original
+    assert {:ok, ["first"]} = Tag.list(client, second)
+  end
+
+  @tag :tmp_dir
+  test "digest lookups report malformed layout entries as index errors", %{tmp_dir: root} do
+    client = Client.new()
+
+    index = %{
+      "schemaVersion" => 2,
+      "mediaType" => "application/vnd.oci.image.index.v1+json",
+      "manifests" => []
+    }
+
+    assert {:ok, metadata} = Manifest.put(client, Reference.format(root, "first"), index)
+    pinned = Reference.format(root, {:digest, metadata.digest})
+    path = Path.join(root, "index.json")
+    doc = JSON.decode!(File.read!(path))
+
+    for entry <- [42, nil, %{"digest" => metadata.digest}] do
+      File.write!(path, JSON.encode!(%{doc | "manifests" => [entry | doc["manifests"]]}))
+      assert {:error, %Regc.Error{code: :invalid_index}} = Manifest.get(client, pinned)
+    end
+  end
+
   test "rejects malformed OCI layout metadata" do
     root = layout_path()
     on_exit(fn -> File.rm_rf!(root) end)
@@ -303,6 +373,15 @@ defmodule Regc.OCILayoutTest do
              OCILayout.ping(client, reference, [])
 
     File.write!(Path.join(root, "oci-layout"), ~s({"imageLayoutVersion":"1.0.0"}))
+
+    for media_type <- ["application/vnd.oci.image.manifest.v1+json", nil] do
+      index = %{"schemaVersion" => 2, "mediaType" => media_type, "manifests" => []}
+      File.write!(Path.join(root, "index.json"), JSON.encode!(index))
+
+      assert {:error, %Regc.Error{code: :invalid_index}} =
+               OCILayout.ping(client, reference, [])
+    end
+
     File.write!(Path.join(root, "index.json"), "not-json")
 
     assert {:error, %Regc.Error{code: :invalid_json}} =

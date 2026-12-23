@@ -15,7 +15,7 @@ Add `regc` to the dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:regc, "~> 0.0.1"}
+    {:regc, "~> 0.0.3"}
   ]
 end
 ```

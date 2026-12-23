@@ -11,6 +11,27 @@ defmodule Regc.ImageLayoutTest do
   @config_media_type "application/vnd.oci.image.config.v1+json"
   @layer_media_type "application/vnd.oci.image.layer.v1.tar+gzip"
 
+  @tag :tmp_dir
+  test "imports a layout without a top-level index mediaType", %{tmp_dir: dir} do
+    client = Client.new()
+    root = Path.join(dir, "source")
+    source = Reference.format(root, "latest")
+    target = Reference.format(Path.join(dir, "target"), "copy")
+
+    assert {:ok, config} = Blob.put(client, source, "{}", media_type: @config_media_type)
+    assert {:ok, layer} = Blob.put(client, source, "layer", media_type: @layer_media_type)
+    manifest = image_manifest(config, layer)
+    assert {:ok, metadata} = Manifest.put(client, source, manifest, media_type: @oci_manifest)
+
+    path = Path.join(root, "index.json")
+    index = path |> File.read!() |> JSON.decode!() |> Map.delete("mediaType")
+    File.write!(path, JSON.encode!(index))
+
+    assert :ok = Image.import(client, root, target, layout_tag: "latest")
+    assert {:ok, copied} = Manifest.get(client, target)
+    assert copied.descriptor.digest == metadata.digest
+  end
+
   test "filters and exports an index, imports it, and retags without copying layers" do
     source_root = layout_path("source")
     export_root = layout_path("export")
@@ -121,6 +142,40 @@ defmodule Regc.ImageLayoutTest do
 
     assert {:error, %Regc.Error{code: :repository_mismatch}} =
              Image.retag(client, imported, other_repository)
+
+    assert :ok =
+             Image.export(client, source, export_root,
+               layout_tag: "both",
+               platforms: ["linux/arm64", "linux/amd64"]
+             )
+
+    assert {:ok, both} = Manifest.get(client, Reference.format(export_root, "both"))
+    assert both.descriptor.digest == source_metadata.digest
+
+    assert {:ok, inner} = Manifest.get(client, source)
+
+    child =
+      inner.raw
+      |> raw_descriptor(@oci_index)
+      |> Map.put("data", Base.encode64(inner.raw))
+      |> Map.put("urls", ["https://example.org/original"])
+      |> Map.put("annotations", %{"name" => "inner"})
+
+    nested = Reference.format(source_root, "nested")
+    assert {:ok, _} = Manifest.put(client, nested, %{index | "manifests" => [child]})
+
+    assert :ok =
+             Image.export(client, nested, export_root,
+               layout_tag: "nested",
+               platforms: ["linux/amd64"]
+             )
+
+    assert {:ok, outer} = Manifest.get(client, Reference.format(export_root, "nested"))
+    assert [updated] = outer.manifests
+    assert updated.digest == filtered.descriptor.digest
+    assert updated.annotations == %{"name" => "inner"}
+    assert updated.data == nil
+    assert updated.urls == nil
   end
 
   test "copies registry to layout and imports layout back to a registry" do
