@@ -142,6 +142,31 @@ defmodule Regc.ImageLayoutTest do
 
     assert {:error, %Regc.Error{code: :repository_mismatch}} =
              Image.retag(client, imported, other_repository)
+
+    assert {:ok, inner} = Manifest.get(client, source)
+
+    child =
+      inner.raw
+      |> raw_descriptor(@oci_index)
+      |> Map.put("data", Base.encode64(inner.raw))
+      |> Map.put("urls", ["https://example.org/original"])
+      |> Map.put("annotations", %{"name" => "inner"})
+
+    nested = Reference.format(source_root, "nested")
+    assert {:ok, _} = Manifest.put(client, nested, %{index | "manifests" => [child]})
+
+    assert :ok =
+             Image.export(client, nested, export_root,
+               layout_tag: "nested",
+               platforms: ["linux/amd64"]
+             )
+
+    assert {:ok, outer} = Manifest.get(client, Reference.format(export_root, "nested"))
+    assert [updated] = outer.manifests
+    assert updated.digest == filtered.descriptor.digest
+    assert updated.annotations == %{"name" => "inner"}
+    assert updated.data == nil
+    assert updated.urls == nil
   end
 
   test "copies registry to layout and imports layout back to a registry" do

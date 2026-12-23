@@ -693,19 +693,8 @@ defmodule Regc.Image do
                  state
                ) do
             {:ok, transformed_child, state} ->
-              transformed_descriptor =
-                %{
-                  descriptor
-                  | media_type: transformed_child.descriptor.media_type,
-                    digest: transformed_child.descriptor.digest,
-                    size: transformed_child.descriptor.size
-                }
-
-              transformed_document =
-                document
-                |> Map.put("mediaType", transformed_descriptor.media_type)
-                |> Map.put("digest", transformed_descriptor.digest)
-                |> Map.put("size", transformed_descriptor.size)
+              {transformed_descriptor, transformed_document} =
+                update_child_descriptor(descriptor, document, transformed_child.descriptor)
 
               {:cont,
                {:ok, transformed ++ [{transformed_descriptor, transformed_document}], state}}
@@ -720,6 +709,30 @@ defmodule Regc.Image do
           {:cont, {:ok, transformed, state}}
         end
     end)
+  end
+
+  defp update_child_descriptor(%{digest: digest} = descriptor, document, %{digest: digest}),
+    do: {descriptor, document}
+
+  defp update_child_descriptor(descriptor, document, child) do
+    # Inline bytes and download URLs refer to the original child.
+    updated = %{
+      descriptor
+      | media_type: child.media_type,
+        digest: child.digest,
+        size: child.size,
+        data: nil,
+        urls: nil
+    }
+
+    document =
+      document
+      |> Map.drop(["data", "urls"])
+      |> Map.put("mediaType", child.media_type)
+      |> Map.put("digest", child.digest)
+      |> Map.put("size", child.size)
+
+    {updated, document}
   end
 
   defp include_index_entry?(
