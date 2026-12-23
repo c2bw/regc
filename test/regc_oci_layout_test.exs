@@ -285,6 +285,28 @@ defmodule Regc.OCILayoutTest do
   end
 
   @tag :tmp_dir
+  test "concurrent first writers preserve every tag", %{tmp_dir: root} do
+    client = Client.new()
+
+    index = %{
+      "schemaVersion" => 2,
+      "mediaType" => "application/vnd.oci.image.index.v1+json",
+      "manifests" => []
+    }
+
+    tags = Enum.map(1..6, &"tag-#{&1}")
+
+    tags
+    |> Task.async_stream(fn tag -> Manifest.put(client, Reference.format(root, tag), index) end,
+      max_concurrency: 6,
+      timeout: 15_000
+    )
+    |> Enum.each(fn result -> assert {:ok, {:ok, _}} = result end)
+
+    assert {:ok, ^tags} = Tag.list(client, Reference.format(root, "latest"))
+  end
+
+  @tag :tmp_dir
   test "oversized tag updates leave the original index readable", %{tmp_dir: root} do
     client = Client.new()
 

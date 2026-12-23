@@ -10,6 +10,14 @@ defmodule Regc.OCILayout.Store do
 
   @spec ensure(Path.t()) :: :ok | {:error, Error.t()}
   def ensure(root) when is_binary(root) do
+    if File.exists?(index_path(root)) do
+      ensure_layout(root)
+    else
+      with_index_lock(root, fn -> ensure_layout(root) end)
+    end
+  end
+
+  defp ensure_layout(root) do
     with :ok <- mkdir(root),
          :ok <- mkdir(Path.join(root, "blobs")),
          :ok <- ensure_layout_marker(root),
@@ -49,16 +57,20 @@ defmodule Regc.OCILayout.Store do
   @spec update_index(Path.t(), (map() -> {:ok, map(), term()} | {:error, Error.t()})) ::
           {:ok, term()} | {:error, Error.t()}
   def update_index(root, update) when is_function(update, 1) do
+    with_index_lock(root, fn ->
+      with :ok <- ensure_layout(root),
+           {:ok, index} <- read_index(root),
+           {:ok, updated, result} <- update.(index),
+           :ok <- write_index(root, updated) do
+        {:ok, result}
+      end
+    end)
+  end
+
+  defp with_index_lock(root, fun) do
     lock = {{__MODULE__, Path.expand(root)}, self()}
 
-    case :global.trans(lock, fn ->
-           with :ok <- ensure(root),
-                {:ok, index} <- read_index(root),
-                {:ok, updated, result} <- update.(index),
-                :ok <- write_index(root, updated) do
-             {:ok, result}
-           end
-         end) do
+    case :global.trans(lock, fun) do
       :aborted ->
         error(
           :index,
