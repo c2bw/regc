@@ -2,7 +2,7 @@ defmodule Regc.OCILayout.Store do
   @moduledoc false
 
   alias Regc.Error
-  alias Regc.Oci.Digest
+  alias Regc.Oci.{Descriptor, Digest}
 
   @layout_version "1.0.0"
   @index_media_type "application/vnd.oci.image.index.v1+json"
@@ -269,7 +269,18 @@ defmodule Regc.OCILayout.Store do
   defp validate_index(%{"schemaVersion" => 2, "manifests" => manifests} = index, root)
        when is_list(manifests) do
     if Map.get(index, "mediaType", @index_media_type) == @index_media_type do
-      :ok
+      Enum.reduce_while(manifests, :ok, fn entry, :ok ->
+        case Descriptor.from_map(entry) do
+          {:ok, _descriptor} ->
+            {:cont, :ok}
+
+          {:error, reason} ->
+            {:halt,
+             error(:index, :invalid_index, "OCI layout index descriptor is invalid", root,
+               cause: reason
+             )}
+        end
+      end)
     else
       invalid_index(root)
     end

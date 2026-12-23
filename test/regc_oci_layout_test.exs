@@ -311,6 +311,27 @@ defmodule Regc.OCILayoutTest do
     assert {:ok, ["first"]} = Tag.list(client, second)
   end
 
+  @tag :tmp_dir
+  test "digest lookups report malformed layout entries as index errors", %{tmp_dir: root} do
+    client = Client.new()
+
+    index = %{
+      "schemaVersion" => 2,
+      "mediaType" => "application/vnd.oci.image.index.v1+json",
+      "manifests" => []
+    }
+
+    assert {:ok, metadata} = Manifest.put(client, Reference.format(root, "first"), index)
+    pinned = Reference.format(root, {:digest, metadata.digest})
+    path = Path.join(root, "index.json")
+    doc = JSON.decode!(File.read!(path))
+
+    for entry <- [42, nil, %{"digest" => metadata.digest}] do
+      File.write!(path, JSON.encode!(%{doc | "manifests" => [entry | doc["manifests"]]}))
+      assert {:error, %Regc.Error{code: :invalid_index}} = Manifest.get(client, pinned)
+    end
+  end
+
   test "rejects malformed OCI layout metadata" do
     root = layout_path()
     on_exit(fn -> File.rm_rf!(root) end)
