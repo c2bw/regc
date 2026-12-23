@@ -284,6 +284,33 @@ defmodule Regc.OCILayoutTest do
              OCILayout.page_next(client, invalid_page)
   end
 
+  @tag :tmp_dir
+  test "oversized tag updates leave the original index readable", %{tmp_dir: root} do
+    client = Client.new()
+
+    index = %{
+      "schemaVersion" => 2,
+      "mediaType" => "application/vnd.oci.image.index.v1+json",
+      "manifests" => []
+    }
+
+    assert {:ok, _} = Manifest.put(client, Reference.format(root, "first"), index)
+    path = Path.join(root, "index.json")
+    doc = path |> File.read!() |> JSON.decode!() |> Map.put("padding", "")
+    limit = 16 * 1024 * 1024
+    padding = String.duplicate("x", limit - byte_size(JSON.encode!(doc)))
+    original = JSON.encode!(%{doc | "padding" => padding})
+    File.write!(path, original)
+
+    second = Reference.format(root, "second")
+
+    assert {:error, %Regc.Error{code: :response_too_large, details: %{limit: ^limit}}} =
+             Manifest.put(client, second, index)
+
+    assert File.read!(path) == original
+    assert {:ok, ["first"]} = Tag.list(client, second)
+  end
+
   test "rejects malformed OCI layout metadata" do
     root = layout_path()
     on_exit(fn -> File.rm_rf!(root) end)

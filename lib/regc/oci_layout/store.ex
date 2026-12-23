@@ -55,7 +55,7 @@ defmodule Regc.OCILayout.Store do
            with :ok <- ensure(root),
                 {:ok, index} <- read_index(root),
                 {:ok, updated, result} <- update.(index),
-                :ok <- atomic_write(index_path(root), JSON.encode!(updated)) do
+                :ok <- write_index(root, updated) do
              {:ok, result}
            end
          end) do
@@ -250,6 +250,18 @@ defmodule Regc.OCILayout.Store do
           "mediaType" => @index_media_type,
           "manifests" => []
         })
+      )
+    end
+  end
+
+  defp write_index(root, index) do
+    body = JSON.encode!(index)
+
+    if byte_size(body) <= @max_index_bytes do
+      atomic_write(index_path(root), body)
+    else
+      error(:index, :response_too_large, "OCI layout metadata exceeds its byte limit", root,
+        details: %{actual: byte_size(body), limit: @max_index_bytes}
       )
     end
   end
