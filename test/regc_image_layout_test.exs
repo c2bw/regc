@@ -143,6 +143,15 @@ defmodule Regc.ImageLayoutTest do
     assert {:error, %Regc.Error{code: :repository_mismatch}} =
              Image.retag(client, imported, other_repository)
 
+    assert :ok =
+             Image.export(client, source, export_root,
+               layout_tag: "both",
+               platforms: ["linux/arm64", "linux/amd64"]
+             )
+
+    assert {:ok, both} = Manifest.get(client, Reference.format(export_root, "both"))
+    assert both.descriptor.digest == source_metadata.digest
+
     assert {:ok, inner} = Manifest.get(client, source)
 
     child =

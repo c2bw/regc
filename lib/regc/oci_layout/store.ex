@@ -10,28 +10,34 @@ defmodule Regc.OCILayout.Store do
 
   @spec ensure(Path.t()) :: :ok | {:error, Error.t()}
   def ensure(root) when is_binary(root) do
-    if File.exists?(index_path(root)) do
-      ensure_layout(root)
-    else
-      with_index_lock(root, fn -> ensure_layout(root) end)
-    end
+    result =
+      if File.exists?(index_path(root)) do
+        ensure_layout(root)
+      else
+        with_index_lock(root, fn -> ensure_layout(root) end)
+      end
+
+    with {:ok, _index} <- result, do: :ok
   end
 
   defp ensure_layout(root) do
     with :ok <- mkdir(root),
          :ok <- mkdir(Path.join(root, "blobs")),
-         :ok <- ensure_layout_marker(root),
-         :ok <- ensure_index(root) do
-      :ok
+         :ok <- ensure_layout_marker(root) do
+      ensure_index(root)
     end
   end
 
   @spec open(Path.t()) :: :ok | {:error, Error.t()}
   def open(root) when is_binary(root) do
+    with {:ok, _index} <- open_index(root), do: :ok
+  end
+
+  @spec open_index(Path.t()) :: {:ok, map()} | {:error, Error.t()}
+  def open_index(root) do
     with {:ok, marker} <- read_json(layout_path(root), @max_index_bytes, :layout),
-         true <- marker["imageLayoutVersion"] == @layout_version,
-         {:ok, _index} <- read_index(root) do
-      :ok
+         true <- marker["imageLayoutVersion"] == @layout_version do
+      read_index(root)
     else
       false ->
         error(
@@ -58,8 +64,7 @@ defmodule Regc.OCILayout.Store do
           {:ok, term()} | {:error, Error.t()}
   def update_index(root, update) when is_function(update, 1) do
     with_index_lock(root, fn ->
-      with :ok <- ensure_layout(root),
-           {:ok, index} <- read_index(root),
+      with {:ok, index} <- ensure_layout(root),
            {:ok, updated, result} <- update.(index),
            :ok <- write_index(root, updated) do
         {:ok, result}
@@ -250,19 +255,10 @@ defmodule Regc.OCILayout.Store do
     path = index_path(root)
 
     if File.exists?(path) do
-      case read_index(root) do
-        {:ok, _index} -> :ok
-        {:error, %Error{}} = failure -> failure
-      end
+      read_index(root)
     else
-      atomic_write(
-        path,
-        JSON.encode!(%{
-          "schemaVersion" => 2,
-          "mediaType" => @index_media_type,
-          "manifests" => []
-        })
-      )
+      index = %{"schemaVersion" => 2, "mediaType" => @index_media_type, "manifests" => []}
+      with :ok <- write_index(root, index), do: {:ok, index}
     end
   end
 
