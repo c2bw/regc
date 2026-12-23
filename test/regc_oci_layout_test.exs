@@ -303,6 +303,15 @@ defmodule Regc.OCILayoutTest do
              OCILayout.ping(client, reference, [])
 
     File.write!(Path.join(root, "oci-layout"), ~s({"imageLayoutVersion":"1.0.0"}))
+
+    for media_type <- ["application/vnd.oci.image.manifest.v1+json", nil] do
+      index = %{"schemaVersion" => 2, "mediaType" => media_type, "manifests" => []}
+      File.write!(Path.join(root, "index.json"), JSON.encode!(index))
+
+      assert {:error, %Regc.Error{code: :invalid_index}} =
+               OCILayout.ping(client, reference, [])
+    end
+
     File.write!(Path.join(root, "index.json"), "not-json")
 
     assert {:error, %Regc.Error{code: :invalid_json}} =

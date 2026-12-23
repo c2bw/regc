@@ -254,18 +254,18 @@ defmodule Regc.OCILayout.Store do
     end
   end
 
-  defp validate_index(
-         %{
-           "schemaVersion" => 2,
-           "mediaType" => @index_media_type,
-           "manifests" => manifests
-         },
-         _root
-       )
-       when is_list(manifests),
-       do: :ok
+  defp validate_index(%{"schemaVersion" => 2, "manifests" => manifests} = index, root)
+       when is_list(manifests) do
+    if Map.get(index, "mediaType", @index_media_type) == @index_media_type do
+      :ok
+    else
+      invalid_index(root)
+    end
+  end
 
-  defp validate_index(_index, root) do
+  defp validate_index(_index, root), do: invalid_index(root)
+
+  defp invalid_index(root) do
     error(
       :index,
       :invalid_index,
